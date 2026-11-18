@@ -1,5 +1,4 @@
-"""CloudWatch metrics emitter. boto3 calls are mocked at the function
-boundary; we verify the metric-data shape, not the AWS call itself."""
+"""CloudWatch metrics emitter: boto3 is mocked and only the metric-data shape is checked."""
 from datetime import datetime
 from unittest import mock
 
@@ -26,9 +25,7 @@ def test_no_repository_returns_error():
 
 
 def test_namespace_override_logs_error(monkeypatch, caplog):
-    """Namespace override produces AccessDenied at PutMetricData time
-    because the CFN policy hardcodes 'Shadow'. Surface it in logs at
-    emit time so adopters notice instead of silently losing metrics."""
+    """A namespace override is logged at emit time, since the CFN policy hardcodes 'Shadow' and PutMetricData would be denied."""
     import logging
     monkeypatch.setenv("SHADOW_CLOUDWATCH_NAMESPACE", "Acme/Shadow")
     with caplog.at_level(logging.ERROR, logger="shadow"):
@@ -53,7 +50,6 @@ def test_metric_data_shape_includes_cost_and_overturn():
     assert "InputTokens" in names
     assert "OutputTokens" in names
     assert "Invocations" in names
-    # ESCALATE-only metric should not appear on a RESPOND.
     assert "Escalations" not in names
 
 

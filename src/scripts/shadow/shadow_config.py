@@ -1,22 +1,18 @@
-"""Loads .shadow.yml from the adopter repo's root.
-
-Precedence (highest to lowest): env var > .shadow.yml > built-in default.
-
-Schema (all fields optional except codebase.src_dir, which has a sensible
-default of repo root if missing):
+"""Loads .shadow.yml from the adopter repo's root; env var > .shadow.yml > built-in default.
+Common fields (all optional; config.py reads the full set):
 
     codebase:
       src_dir: src/main/scala       # primary source root
       file_ext: .scala              # default ""
       test_dir: src/test/scala      # default: inferred via _infer_test_dir
-      language: scala               # legacy issue-respond path only; default ""
+      language: scala               # code-fence language for file snippets; default ""
     bot:
       name: shadow                  # marker comment + comment provenance
       escalate_label: needs-human
     models:
       investigator: <model-id>      # default: built-in investigator default
       critic: <model-id>            # default: matches investigator (must support tool use)
-      reporter: <model-id>          # default: matches investigator
+      reporter: <model-id>          # default: built-in Haiku default
 
 """
 import logging
@@ -27,11 +23,8 @@ logger = logging.getLogger("shadow")
 
 
 def load(repo_root="."):
-    """Path-shaped values escaping repo root are rejected so an upstream
-    maintainer's misconfig can't grep /etc/passwd. Under pull_request_target
-    the repo_root is the base-branch checkout — a malicious PR can't ship
-    config to escalate bot privileges.
-    """
+    """Return the sanitized .shadow.yml dict, or {} if absent or unparseable; path values escaping repo root are dropped.
+    repo_root must be the base-branch checkout so a PR cannot ship its own config."""
     path = Path(repo_root) / ".shadow.yml"
     if not path.exists():
         return {}
@@ -65,16 +58,31 @@ def _sanitize(data):
             continue
         last = keys[-1]
         raw = val.get(last)
-        if not isinstance(raw, str) or not raw:
+        if not isinstance(raw, str):
             continue
-        if raw.startswith("/") or raw.startswith("\\") or (len(raw) >= 2 and raw[1] == ":"):
-            logger.warning(".shadow.yml %s rejected: absolute path %r", ".".join(keys), raw)
-            del val[last]
+        # env_or strips later, so check the value that will actually be used.
+        raw = val[last] = raw.strip()
+        if not raw:
             continue
-        if ".." in raw.replace("\\", "/").split("/"):
-            logger.warning(".shadow.yml %s rejected: '..' segment in %r", ".".join(keys), raw)
+        reason = escapes_repo_root(raw)
+        if reason:
+            logger.warning(".shadow.yml %s rejected: %s %r", ".".join(keys), reason, raw)
             del val[last]
     return data
+
+
+def escapes_repo_root(raw):
+    """Return why a repo-relative path value would escape the repo root, or ""."""
+    # Match the same drive-letter shape as main._canonicalize_path so a legitimate
+    # POSIX name like "a:b" isn't rejected as a Windows path.
+    if raw.startswith("/") or raw.startswith("\\") or (
+        len(raw) >= 3 and raw[0].isascii() and raw[0].isalpha()
+        and raw[1] == ":" and raw[2] in ("/", "\\")
+    ):
+        return "absolute path"
+    if ".." in raw.replace("\\", "/").split("/"):
+        return "'..' segment in"
+    return ""
 
 
 def get(cfg_dict, *keys, default=None):
@@ -88,8 +96,7 @@ def get(cfg_dict, *keys, default=None):
 
 
 def env_or(name, yaml_value, default):
-    """env > yaml > default. Both string sides are stripped so YAML quoted
-    whitespace doesn't leak through asymmetrically with the env path."""
+    """Return env > yaml > default, with both string sides stripped."""
     env = (os.getenv(name) or "").strip()
     if env:
         return env

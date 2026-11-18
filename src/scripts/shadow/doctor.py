@@ -1,15 +1,6 @@
-"""Pre-install / pre-PR sanity check for Shadow.
+"""Shadow preflight check: catches install failures before they become mid-review Bedrock 403s.
 
-Run after CloudFormation provisions the IAM role; catches the install
-failures that otherwise surface as cryptic Bedrock 403s in the middle of
-a real PR review.
-
-  python -m shadow.doctor                           # auto-discover env
-  python -m shadow.doctor --role-arn arn:... --region us-east-1
-
-Each check prints:
-  [PASS] / [WARN] / [FAIL]  description
-              fix: <one-line remediation or doc link>
+  python -m shadow.doctor [--role-arn arn:... --region us-east-1]
 
 Exits 0 if no FAILs, 1 otherwise. WARN never blocks.
 """
@@ -77,7 +68,7 @@ def _check_sts_caller(args, result, arn):
         return None
     try:
         from botocore.exceptions import ClientError, BotoCoreError, NoCredentialsError
-        sts = boto3.client("sts")
+        sts = boto3.client("sts", region_name=_region(args), config=_probe_config())
         ident = sts.get_caller_identity()
     except (ClientError, BotoCoreError, NoCredentialsError) as e:
         result.failed(
@@ -86,9 +77,7 @@ def _check_sts_caller(args, result, arn):
         )
         return None
     actual = ident.get("Arn", "")
-    # When the doctor is run by the workflow itself, the assumed-role ARN
-    # contains the role name; when run locally, it'll be a user ARN — that
-    # also passes (we only need creds to call Bedrock for the next check).
+    # A local user ARN only warns: the Bedrock check just needs working creds.
     if "shadow-bot-ci" in actual:
         result.passed(f"STS identity resolves to shadow-bot-ci: {actual}")
     else:
@@ -99,8 +88,18 @@ def _check_sts_caller(args, result, arn):
     return ident
 
 
+def _probe_config():
+    # A preflight check must fail fast; botocore's default is a 60s timeout with retries.
+    from botocore.config import Config
+    return Config(connect_timeout=5, read_timeout=20, retries={"max_attempts": 2})
+
+
+def _region(args):
+    return args.region or os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
+
+
 def _check_bedrock_access(args, result):
-    region = args.region or os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
+    region = _region(args)
     print(f"        (region: {region} — set --region or AWS_REGION to override)")
     try:
         import boto3
@@ -108,52 +107,45 @@ def _check_bedrock_access(args, result):
     except ImportError:
         result.failed("boto3 missing — see prior FAIL.")
         return
-    # Real-invoke smoke check. ListInferenceProfiles returns AWS-managed
-    # metadata regardless of whether the caller has Bedrock console "Model
-    # access" granted — it would PASS while real Converse() 403s. A 1-token
-    # converse is the only way to detect missing per-account model access
-    # before a real PR review hits the same 403 mid-loop.
-    # Use bedrock_client's helper so doctor and runtime stay in lockstep on
-    # which model families reject sampling params.
+    # Real Converse call: ListInferenceProfiles passes even without per-account model access.
     from .bedrock_client import _build_inference_config
     from . import shadow_config
-    from .config import _DEFAULT_MODEL, _DEFAULT_REPORTER_MODEL
-    # Validate the models the adopter actually configured, not hardcoded ones —
-    # otherwise doctor greens an install whose real model (e.g. a Sonnet 4.6
-    # override) is unreachable. Resolve exactly as Config does: env > .shadow.yml
-    # > default, so a yaml-only override is validated too. Defaults come from
-    # config so a default-model bump can't drift doctor out of sync.
+    from .config import _DEFAULT_MODEL, _DEFAULT_REPORTER_MODEL, _scrub_model_id
+    # Resolve models exactly as Config does (env > .shadow.yml > default) so overrides are probed.
     _default_opus = _DEFAULT_MODEL
     _default_haiku = _DEFAULT_REPORTER_MODEL
     yml = shadow_config.load(args.repo_root or os.getenv("SHADOW_REPO_ROOT", "."))
-    investigator = shadow_config.env_or(
-        "BEDROCK_MODEL_ID", shadow_config.get(yml, "models", "investigator"), _default_opus)
-    reporter = shadow_config.env_or(
-        "BEDROCK_REPORTER_MODEL_ID", shadow_config.get(yml, "models", "reporter"), _default_haiku)
-    critic = shadow_config.env_or(
-        "BEDROCK_CRITIC_MODEL_ID", shadow_config.get(yml, "models", "critic"), investigator)
-    issue = shadow_config.env_or(
-        "BEDROCK_ISSUE_MODEL_ID", shadow_config.get(yml, "models", "issue"), reporter)
-    # (label, model_id, needs_structured_output). The Reporter and Issue paths
-    # send outputConfig.textFormat, which some models (Opus 4.8 / Sonnet 5)
-    # reject — probe those WITH a schema so a misconfigured issue/reporter model
-    # fails preflight here instead of hard-failing on the first real issue.
+    def resolve(var, stage, default):
+        return _scrub_model_id(shadow_config.env_or(var, shadow_config.get(yml, "models", stage), default), default)
+    investigator = resolve("BEDROCK_MODEL_ID", "investigator", _default_opus)
+    reporter = resolve("BEDROCK_REPORTER_MODEL_ID", "reporter", _default_haiku)
+    critic = resolve("BEDROCK_CRITIC_MODEL_ID", "critic", investigator)
+    issue = resolve("BEDROCK_ISSUE_MODEL_ID", "issue", reporter)
+    # (label, model_id, needs_structured_output): some models reject outputConfig, so probe with a schema.
     needed = [("Investigator", investigator, False), ("Reporter", reporter, True)]
     if critic != investigator:
         needed.append(("Critic", critic, False))
     if issue != reporter:
         needed.append(("Issue", issue, True))
-    client = boto3.client("bedrock-runtime", region_name=region)
+    try:
+        client = boto3.client("bedrock-runtime", region_name=region, config=_probe_config())
+    except (ClientError, BotoCoreError, NoCredentialsError) as e:
+        result.failed(f"Bedrock client setup failed in {region}: {type(e).__name__}",
+                      "check --region or AWS_REGION")
+        return
     # Minimal schema mirroring the runtime structured-output shape.
     _probe_schema = json.dumps({"type": "object", "properties": {"ok": {"type": "string"}},
                                 "required": ["ok"], "additionalProperties": False})
     failures = []
     for label, model_id, needs_struct in needed:
         try:
+            # Reachability only: runtime retries a model that rejects temperature, so the probe sends none.
+            inference = _build_inference_config(16, 0.0, model_id)
+            inference.pop("temperature", None)
             kwargs = {
                 "modelId": model_id,
                 "messages": [{"role": "user", "content": [{"text": "hi"}]}],
-                "inferenceConfig": _build_inference_config(16, 0.0, model_id),
+                "inferenceConfig": inference,
             }
             if needs_struct:
                 kwargs["outputConfig"] = {"textFormat": {"type": "json_schema",
@@ -180,19 +172,14 @@ def _check_bedrock_access(args, result):
 
 
 def _check_guardrail(args, result):
-    """Validate the Bedrock guardrail wiring. The CFN Launch Stack provisions
-    a default guardrail by default (ProvisionGuardrail=true) and emits a
-    GuardrailId + GuardrailVersion output. If GUARDRAIL_ID is unset here, the
-    most likely cause is the adopter forgot to copy the CFN output into a
-    repo secret. We call bedrock:GetGuardrail to confirm the role can read
-    the configured guardrail at the configured version — a cheap server-side
-    check that catches typos + unset versions before a real PR review."""
+    """Fail if GUARDRAIL_ID is unset when Config() would exit for it, else warn; a set ID must pass GetGuardrail at GUARDRAIL_VERSION (default DRAFT)."""
     region = args.region or os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
     guardrail_id = os.getenv("GUARDRAIL_ID", "").strip()
     guardrail_version = os.getenv("GUARDRAIL_VERSION", "").strip() or "DRAFT"
 
     if not guardrail_id:
-        result.warned(
+        from .config import guardrail_gate_fails
+        (result.failed if guardrail_gate_fails() else result.warned)(
             "GUARDRAIL_ID is not set; the bot will run without a Bedrock-server-side "
             "prompt-injection scanner.",
             f"if you used the CFN Launch Stack, copy the GuardrailId output into a "
@@ -210,7 +197,7 @@ def _check_guardrail(args, result):
         return
 
     try:
-        bedrock_admin = boto3.client("bedrock", region_name=region)
+        bedrock_admin = boto3.client("bedrock", region_name=region, config=_probe_config())
         bedrock_admin.get_guardrail(
             guardrailIdentifier=guardrail_id,
             guardrailVersion=guardrail_version,
@@ -257,8 +244,17 @@ def _check_shadow_yml(args, result):
             "validate with `python -c 'import yaml; yaml.safe_load(open(\".shadow.yml\"))'`",
         )
         return
-    src_dir = (data.get("codebase") or {}).get("src_dir")
-    if not src_dir:
+    from . import shadow_config
+    raw = data.get("codebase") if isinstance(data, dict) else None
+    src_dir = shadow_config.get(shadow_config.load(repo_root), "codebase", "src_dir")
+    if isinstance(raw, dict) and raw.get("src_dir") and not isinstance(src_dir, str):
+        result.failed(
+            ".shadow.yml codebase.src_dir is rejected at runtime (absolute, '..' or not a string); "
+            "Shadow will scan the repo root",
+            "use a repo-relative directory such as src",
+        )
+        return
+    if not isinstance(src_dir, str) or not src_dir:
         result.warned(
             ".shadow.yml has no codebase.src_dir; Shadow will scan repo root.",
             "set codebase.src_dir to your project's primary source directory",
@@ -281,6 +277,10 @@ def _check_prompts_loadable(args, result):
         # Allow standalone invocation without package context.
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from shadow import prompts
+    from . import shadow_config
+    from .config import resolve_review_profile
+    prompts.set_profile(resolve_review_profile(
+        shadow_config.load(args.repo_root or os.getenv("SHADOW_REPO_ROOT", "."))))
     prov = prompts.compute_prompt_provenance()
     missing = [p for p in prov["prompts"] if not p["loaded"]]
     if missing:
@@ -290,11 +290,7 @@ def _check_prompts_loadable(args, result):
             f"verify the shadow_ref pin includes prompts/ directory; see {_DOC_BASE}troubleshooting",
         )
         return
-    # Silent-misconfig guard: a stage whose SM_<var> is configured but whose
-    # resolved source is a disk file means the SM fetch missed and a commit
-    # prompt silently fell back to the bundled default — the adopter believes
-    # their custom prompt is live when it is not. Loaded=True hides this, so
-    # inspect the source label against the configured SM_* env vars.
+    # A configured SM_<var> that resolved to a file: source means the custom prompt silently fell back.
     fell_back = [
         (stage, env_var)
         for stage, env_var, _filename, _fb in prompts._ACTIVE_PROMPTS
@@ -324,13 +320,8 @@ def _stage_source(prov, stage):
 
 
 def _check_slack(args, result):
-    """Validate the Slack webhook format if configured. Slack is optional and
-    off by default, so an unset webhook is an informational PASS. When set, a
-    malformed URL would only surface as a swallowed delivery failure at the
-    first real escalation — this catches a typo'd/expired-shaped URL at
-    preflight instead, closing the last integration doctor didn't cover. We
-    check shape only (never POST — that would spam the channel) and never log
-    the URL, whose path segment is a bearer credential."""
+    """Check SLACK_WEBHOOK_URL shape only; unset passes. Never POST (spams the channel)
+    and never log the URL: its path is a bearer credential."""
     url = os.getenv("SLACK_WEBHOOK_URL", "").strip()
     if not url:
         result.passed("SLACK_WEBHOOK_URL not set — Slack escalations disabled (optional).")

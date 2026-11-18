@@ -10,14 +10,29 @@ from botocore.exceptions import ClientError, BotoCoreError
 logger = logging.getLogger("shadow")
 
 _CIRCUIT_BREAKER_THRESHOLD = 3
+_CIRCUIT_BREAKER_COOLDOWN_SECONDS = 60
+# guardContent is capped near 25K characters; beyond it Converse raises ValidationException.
+_GUARD_CONTENT_MAX_CHARS = 20_000
+
+
+def fit_for_guardrail(text):
+    """Keep the start (title, body) and end (newest comments) of an over-long untrusted prompt."""
+    if len(text) <= _GUARD_CONTENT_MAX_CHARS:
+        return text
+    logger.warning("Untrusted prompt is %d chars; truncating its middle to fit the guardrail cap", len(text))
+    half = _GUARD_CONTENT_MAX_CHARS // 2
+    return text[:half] + "\n[...truncated...]\n" + text[-half:]
+
+
+def error_label(exc):
+    """Exception class plus the AWS error code; never the message, which can echo request content or bucket and key names."""
+    response = getattr(exc, "response", None)
+    code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+    return f"{type(exc).__name__} ({code})" if code else type(exc).__name__
 
 
 def _is_throttling_error(exc):
-    """Detect a Bedrock ThrottlingException. boto3 surfaces it as ClientError
-    with Error.Code='ThrottlingException'. Distinguishing throttle from
-    other ClientError lets the caller skip (rerun later) instead of
-    escalating a transient capacity hit.
-    """
+    """True for a Bedrock throttle ClientError, so callers can SKIP (rerun later) instead of escalating."""
     if not isinstance(exc, ClientError):
         return False
     code = ""
@@ -27,12 +42,7 @@ def _is_throttling_error(exc):
         return False
     return code == "ThrottlingException" or code == "TooManyRequestsException"
 
-# Model families that reject `temperature` on Bedrock Converse (Opus 4.7+ and
-# single-digit Opus/Sonnet majors >= 5). Each alternative is boundary-anchored
-# with (?!\d) so it can't substring-match a larger number or date suffix
-# (`opus-4-70`, `sonnet-20240229`). This is only a fast path: _converse_with_retry
-# retries without sampling params if a model reports it rejected, so a family
-# missing here still degrades gracefully rather than hard-failing.
+# Fast path for models that reject `temperature`; (?!\d) stops matches on `opus-4-70` or date suffixes.
 _NO_SAMPLING_PARAMS_PATTERN = re.compile(
     r"opus-4-[7-9](?!\d)"
     r"|opus-[5-9](?!\d)"
@@ -41,9 +51,7 @@ _NO_SAMPLING_PARAMS_PATTERN = re.compile(
 
 
 def _build_inference_config(max_tokens, temperature, model_id):
-    """Compose inferenceConfig for converse(). Drops temperature for models
-    that reject it; leaves the field on older Claude models so we keep the
-    existing 0.3 sampling behavior for Reporter/Haiku/legacy."""
+    """Return converse() inferenceConfig, omitting temperature for models that reject it."""
     cfg = {"maxTokens": max_tokens}
     if model_id and _NO_SAMPLING_PARAMS_PATTERN.search(model_id):
         return cfg
@@ -52,10 +60,7 @@ def _build_inference_config(max_tokens, temperature, model_id):
 
 
 def _is_sampling_deprecated_error(exc):
-    """True if a Bedrock error says a sampling param (temperature/top_p/top_k)
-    is deprecated/unsupported for the model — the signal to retry without it.
-    Matches on message text because Bedrock returns a generic ValidationException
-    for this, not a distinct code."""
+    """True if a Bedrock error rejects a sampling param. Matches message text: Bedrock has no distinct code for it."""
     msg = str(getattr(exc, "response", "") or exc).lower()
     rejected = ("deprecated" in msg or "not supported" in msg
                 or "unsupported" in msg or "not allowed" in msg)
@@ -78,39 +83,37 @@ class BedrockClient:
         )
         self._guardrail_id = cfg.guardrail_id
         self._guardrail_version = cfg.guardrail_version
-        # Per-model breaker — Reporter (Haiku) and Investigator/Critic (Opus)
-        # hit different throttle pools; a Haiku saturation should not block
-        # Opus calls in the same run. Resets per-process; GHA runs ephemeral.
+        # Per-model breaker: Reporter (Haiku) and Investigator/Critic (Opus) default to separate throttle pools.
         self._failures = {}
-        self._open_models = set()
-        # Track most-recent failure across all models so callers (main.py)
-        # can embed which model actually failed in artifact reasons. Tuple
-        # of (model_id, exception_class_name, monotonic_timestamp,
-        # is_throttle). None until the first failure.
+        self._open_models = {}  # model_id -> when the breaker opened
+        # (model_id, exception_class_name, monotonic_timestamp, is_throttle) or None.
         self._last_failure = None
+        self._timeout_clients = {}
 
     def _client_for_timeout(self, timeout_seconds):
-        """Return a client whose read_timeout is at most timeout_seconds.
-        Single-attempt retry policy: retry storms aren't useful when the
-        caller is already on a tight wall-clock budget."""
-        if timeout_seconds is None or timeout_seconds >= self._default_timeout:
+        """Return a client whose read_timeout is at most timeout_seconds, with a single attempt."""
+        # The default client can spend 3 attempts × read_timeout, so it's only safe with that much left.
+        if timeout_seconds is None or timeout_seconds >= 3 * self._default_timeout:
             return self._client
-        if timeout_seconds <= 0:
-            timeout_seconds = 1  # botocore rejects 0/negative
-        return boto3.client(
+        timeout_seconds = max(1, min(timeout_seconds, self._default_timeout))  # botocore rejects 0
+        # Whole-second buckets so a shrinking budget reuses a client instead of rebuilding one per turn.
+        bucket = int(timeout_seconds)
+        cached = self._timeout_clients.get(bucket)
+        if cached is not None:
+            return cached
+        client = boto3.client(
             "bedrock-runtime",
             config=BotoConfig(
-                read_timeout=timeout_seconds,
-                connect_timeout=min(timeout_seconds, self._default_timeout),
+                read_timeout=bucket,
+                connect_timeout=bucket,
                 retries={"max_attempts": 1, "mode": "standard"},
             ),
         )
+        self._timeout_clients[bucket] = client
+        return client
 
     def _converse_with_retry(self, client, kwargs):
-        """Call converse(); if the model rejects a sampling param as deprecated,
-        strip temperature from inferenceConfig and retry once. Backstops the
-        _NO_SAMPLING_PARAMS_PATTERN fast path so a newer model missing from that
-        list degrades gracefully instead of hard-failing every call."""
+        """Call converse(); if the model rejects temperature, retry once without it."""
         try:
             return client.converse(**kwargs)
         except (ClientError, BotoCoreError) as e:
@@ -127,30 +130,19 @@ class BedrockClient:
             raise
 
     def is_model_available(self, model_id):
-        return (model_id or self._model_id) not in self._open_models
-
-    @property
-    def available(self):
-        # Coarse fallback for callers that don't know which model_id they'll
-        # use; granular per-model checks should call is_model_available.
-        return not self._open_models
+        # After the cooldown one probe may pass: a failure re-opens the breaker, a success closes it.
+        opened = self._open_models.get(model_id or self._model_id)
+        return opened is None or time.monotonic() - opened >= _CIRCUIT_BREAKER_COOLDOWN_SECONDS
 
     def _record_success(self, model_id):
         self._failures[model_id] = 0
-        # Clear the failure attribution. Without this, last_failed_model()
-        # and last_failure_was_throttle() report a long-past failure even
-        # after a successful subsequent call — a Reporter that succeeded
-        # after the Investigator throttled would mis-attribute its later
-        # `inv_result.text == ""` (e.g., Guardrail intervention) as a
-        # throttle and SKIP a workflow run that needed to ESCALATE.
+        self._open_models.pop(model_id, None)
+        # Stale throttle attribution would turn a later empty result into a SKIP that needed to ESCALATE.
         self._last_failure = None
 
     def _record_failure(self, model_id, exc):
         n = self._failures.get(model_id, 0) + 1
         self._failures[model_id] = n
-        # Stash the most recent failure for last_failed_model(). Callers
-        # embed this in the artifact's `reason` to attribute which agent
-        # stage (investigator / critic / reporter) actually broke.
         self._last_failure = (
             model_id,
             type(exc).__name__,
@@ -158,18 +150,13 @@ class BedrockClient:
             _is_throttling_error(exc),
         )
         logger.error(
-            f"Bedrock failed for {model_id} ({n}/{_CIRCUIT_BREAKER_THRESHOLD}): {exc}"
+            f"Bedrock failed for {model_id} ({n}/{_CIRCUIT_BREAKER_THRESHOLD}): {error_label(exc)}"
         )
         if n >= _CIRCUIT_BREAKER_THRESHOLD:
-            self._open_models.add(model_id)
+            self._open_models[model_id] = time.monotonic()
 
     def _record_guardrail(self, model_id):
-        """Stamp _last_failure with a synthetic GuardrailIntervention so
-        last_failed_model() doesn't return stale state from an earlier turn
-        (or None after a recent _record_success). Not counted as a circuit-
-        breaker failure — guardrail blocks are policy decisions, not
-        infrastructure problems — so self._failures is left untouched.
-        """
+        """Record a GuardrailIntervention as the last failure without counting it toward the breaker."""
         self._last_failure = (
             model_id,
             "GuardrailIntervention",
@@ -178,135 +165,48 @@ class BedrockClient:
         )
 
     def last_failed_model(self) -> Optional[Tuple[str, str]]:
-        """Return (model_id, exception_class_name) of the most recent
-        Bedrock failure across all models, or None if no failure has been
-        recorded. Used by main.py to embed the failed model in the
-        artifact reason so operators can tell which agent stage broke.
-        """
+        """Return (model_id, exception_class_name) of the latest failure, or None; a success clears it."""
         if self._last_failure is None:
             return None
         model_id, exc_name, _ts, _is_throttle = self._last_failure
         return (model_id, exc_name)
 
     def last_failure_was_throttle(self) -> bool:
-        """True iff the most recent failure was a ThrottlingException.
-        Callers use this to write a SKIP (rerun later) instead of
-        escalating a 200-PR storm on a 5min throttle window."""
+        """True iff the most recent failure was a throttle, so callers SKIP instead of escalating."""
         return self._last_failure is not None and self._last_failure[3]
 
     @property
     def has_guardrail(self):
-        """Whether a guardrail is configured on this client. Read by
-        agent_loop to decide whether to compose guardContent blocks."""
+        """Whether a guardrail is configured on this client."""
         return bool(self._guardrail_id)
 
     def invoke(self, system_prompt, user_prompt, max_tokens=4096,
                temperature=0.3, json_schema=None, cache_prefix=False,
                model_id=None):
-        """Invoke Bedrock Converse API with guardrail on user message only.
-
-        - system_prompt: Instructions + trusted context (KB, diffs, codebase).
-            Passed as a plain SystemContentBlock. The guardrail does not assess
-            system prompts without guardContent.
-        - user_prompt: Untrusted user input (issue title/body, PR title/body,
-            comments). When guardrail is configured, wrapped in guardContent
-            so the guardrail scans it for prompt injection.
-        - cache_prefix: when True, append a cachePoint after the system block
-            so subsequent calls with the same system prefix can be served as
-            cache reads. Opt-in because legacy PR file-review callers embed
-            per-PR diff bytes in system_prompt — caching there pays the 1.25x
-            write premium with zero reuse. Issue/followup callers pass True
-            since their prefix is KB + codebase_map, stable across calls.
-        - model_id: override the default model for this call. Issue triage
-            uses Haiku because Opus (4.7/4.8) doesn't accept outputConfig.textFormat
-            (structured output) over Bedrock today; Haiku does.
-        """
-        target_model = model_id or self._model_id
-        if not self.is_model_available(target_model):
-            logger.warning("Circuit breaker open for %s, skipping", target_model)
-            return None
-        try:
-            if self._guardrail_id:
-                user_content = [{"guardContent": {"text": {"text": user_prompt}}}]
-            else:
-                user_content = [{"text": user_prompt}]
-
-            kwargs = {
-                "modelId": target_model,
-                "messages": [{"role": "user", "content": user_content}],
-                "inferenceConfig": _build_inference_config(max_tokens, temperature, target_model),
-            }
-
-            if system_prompt:
-                system_blocks = [{"text": system_prompt}]
-                if cache_prefix:
-                    system_blocks.append({"cachePoint": {"type": "default"}})
-                kwargs["system"] = system_blocks
-
-            if json_schema:
-                kwargs["outputConfig"] = {
-                    "textFormat": {
-                        "type": "json_schema",
-                        "structure": {"jsonSchema": {
-                            "schema": json_schema,
-                            "name": "bot_response",
-                        }},
-                    }
-                }
-
-            if self._guardrail_id:
-                kwargs["guardrailConfig"] = {
-                    "guardrailIdentifier": self._guardrail_id,
-                    "guardrailVersion": self._guardrail_version,
-                    "trace": "enabled",
-                }
-
-            resp = self._converse_with_retry(self._client, kwargs)
-
-            if resp.get("stopReason") == "guardrail_intervened":
-                logger.warning("Guardrail intervened: %s", resp.get("trace", ""))
-                self._record_guardrail(target_model)
-                return None
-
-            output = resp.get("output", {}).get("message", {}).get("content", [])
-            if not output:
-                raise ValueError("Empty Bedrock response")
-
-            self._record_success(target_model)
-            usage = resp.get("usage", {})
-            logger.info("Bedrock: input=%s, output=%s, cacheRead=%s, cacheWrite=%s",
-                        usage.get("inputTokens"), usage.get("outputTokens"),
-                        usage.get("cacheReadInputTokens"), usage.get("cacheWriteInputTokens"))
-            return (output[0].get("text") or "").strip()
-        except (ClientError, BotoCoreError, ValueError, KeyError, ConnectionError) as e:
-            self._record_failure(target_model, e)
-            return None
+        """Converse call returning only the text (None on failure). The guardrail scans only the
+        user message. cache_prefix adds a cachePoint after a system prompt that repeats across calls."""
+        return self.invoke_with_usage(system_prompt, user_prompt, max_tokens, temperature,
+                                      json_schema, model_id=model_id, cache_prefix=cache_prefix)[0]
 
     def invoke_with_usage(self, system_prompt, user_prompt, max_tokens=4096,
                            temperature=0.3, json_schema=None,
-                           timeout_seconds=None, model_id=None):
-        """Like invoke() but also returns the response's token usage dict.
-        Returns (None, {}) on failure.
-
-        timeout_seconds (optional): per-call read/connect timeout, used by
-        the Reporter to bound the call at the remaining wall-clock budget.
-
-        model_id (optional): override the default model for this call. Used
-        to run cheaper structured-output stages (e.g., Reporter on Haiku)
-        on the same client without a second BedrockClient instance.
-
-        No cachePoint: the Reporter (sole caller) embeds the per-PR diff
-        in its system prompt, so the cache prefix never repeats. invoke()'s
-        cache_prefix opt-in is not exposed here — no caller has a stable
-        prefix to cache.
-        """
+                           timeout_seconds=None, model_id=None, cache_prefix=False,
+                           untrusted_text=None):
+        """Like invoke() but returns (text, usage); (None, {}) on failure.
+        untrusted_text, when set, is the only part sent as guardContent (cap ~25K) and must be
+        the untrusted slice of user_prompt; without it the whole user_prompt is guarded."""
         effective_model = model_id or self._model_id
         if not self.is_model_available(effective_model):
             logger.warning("Circuit breaker open for %s, skipping", effective_model)
             return None, {}
         try:
-            if self._guardrail_id:
-                user_content = [{"guardContent": {"text": {"text": user_prompt}}}]
+            if self._guardrail_id and untrusted_text:
+                # The slice is already inside user_prompt; send it once, in the guarded block.
+                trusted = user_prompt.replace(untrusted_text, "", 1).strip()
+                user_content = ([{"text": trusted}] if trusted else []) + [
+                    {"guardContent": {"text": {"text": fit_for_guardrail(untrusted_text)}}}]
+            elif self._guardrail_id:
+                user_content = [{"guardContent": {"text": {"text": fit_for_guardrail(user_prompt)}}}]
             else:
                 user_content = [{"text": user_prompt}]
             kwargs = {
@@ -316,6 +216,8 @@ class BedrockClient:
             }
             if system_prompt:
                 kwargs["system"] = [{"text": system_prompt}]
+                if cache_prefix:
+                    kwargs["system"].append({"cachePoint": {"type": "default"}})
             if json_schema:
                 kwargs["outputConfig"] = {
                     "textFormat": {
@@ -330,12 +232,12 @@ class BedrockClient:
                 kwargs["guardrailConfig"] = {
                     "guardrailIdentifier": self._guardrail_id,
                     "guardrailVersion": self._guardrail_version,
-                    "trace": "enabled",
                 }
             client = self._client_for_timeout(timeout_seconds)
             resp = self._converse_with_retry(client, kwargs)
             if resp.get("stopReason") == "guardrail_intervened":
-                logger.warning("Guardrail intervened: %s", resp.get("trace", ""))
+                # The trace can carry the matched secret or PII, and Actions logs may be public.
+                logger.warning("Guardrail intervened: stopReason=guardrail_intervened")
                 self._record_guardrail(effective_model)
                 return None, resp.get("usage", {}) or {}
             output = resp.get("output", {}).get("message", {}).get("content", [])
@@ -354,33 +256,17 @@ class BedrockClient:
             return None, {}
 
     def converse_with_tools(self, system_prompt, messages, tool_specs,
-                             max_tokens=8000, temperature=0.3, model_id=None):
-        """One turn of Converse with optional toolConfig. Returns the raw
-        response dict (or None on failure / guardrail intervention /
-        circuit open).
-
-        tool_specs may be None to omit toolConfig, but callers that pass a
-        message history containing prior toolUse/toolResult blocks MUST keep
-        tool_specs populated — Bedrock validates history against toolConfig.
-
-        model_id (optional): override the default model. Used to run the
-        Critic on a cheaper model (Haiku) while keeping Investigator on Opus.
-        Within one agent's loop, the model stays fixed across turns — switching
-        mid-loop would invalidate the message cache.
-
-        Two cachePoints: one after the system block, one at the tail of the
-        last message (so the growing conversation history is cached
-        turn-over-turn instead of re-priced as fresh input every turn).
-        Opus 4.x and Haiku 4.5 require ≥4,096 tokens before a cachePoint for
-        it to take effect; first-turn message-tail caches silently no-op on
-        small payloads but become useful once tool results accumulate.
-        """
+                             max_tokens=8000, temperature=0.3, model_id=None, timeout_seconds=None):
+        """One Converse turn; returns the raw response, or None on failure, guardrail or open circuit.
+        Keep tool_specs set whenever history holds toolUse/toolResult blocks (Bedrock validates them),
+        and keep model_id fixed within one loop (switching invalidates the cache)."""
         effective_model = model_id or self._model_id
         if not self.is_model_available(effective_model):
             logger.warning("Circuit breaker open for %s, skipping", effective_model)
             return None
         try:
             wrapped_messages = self._wrap_first_user_for_guardrail(messages)
+            # Opus 4.x and Haiku 4.5 need >=4,096 tokens before a cachePoint; smaller first-turn tails no-op.
             wrapped_messages = self._append_tail_cache_point(wrapped_messages)
             kwargs = {
                 "modelId": effective_model,
@@ -398,11 +284,10 @@ class BedrockClient:
                 kwargs["guardrailConfig"] = {
                     "guardrailIdentifier": self._guardrail_id,
                     "guardrailVersion": self._guardrail_version,
-                    "trace": "enabled",
                 }
-            resp = self._converse_with_retry(self._client, kwargs)
+            resp = self._converse_with_retry(self._client_for_timeout(timeout_seconds), kwargs)
             if resp.get("stopReason") == "guardrail_intervened":
-                logger.warning("Guardrail intervened on tool-use turn: %s", resp.get("trace", ""))
+                logger.warning("Guardrail intervened on tool-use turn: stopReason=guardrail_intervened")
                 self._record_guardrail(effective_model)
                 return None
             self._record_success(effective_model)
@@ -412,9 +297,7 @@ class BedrockClient:
             return None
 
     def _append_tail_cache_point(self, messages):
-        """Append a cachePoint to the last message's content. Returns a new
-        list so the caller's `messages` is not mutated (cachePoints would
-        otherwise accumulate turn-over-turn)."""
+        """Return a new list with a cachePoint on the last message; never mutates `messages`."""
         if not messages:
             return messages
         last = messages[-1]
@@ -425,18 +308,8 @@ class BedrockClient:
         return messages[:-1] + [{**last, "content": content}]
 
     def _wrap_first_user_for_guardrail(self, messages):
-        """Wrap the first user message's text in guardContent for guardrail
-        scanning. Skipped when the caller has already set a guardContent
-        block (signals an explicit trust boundary, don't re-wrap adjacent
-        trusted text).
-
-        Assumes callers using the [trusted, guardContent(untrusted)]
-        composition pattern from agent_loop._build_user_content. Reusing
-        this helper with arbitrary content layouts (e.g., multiple
-        text blocks alongside a guardContent block) requires re-thinking
-        the wrap rule — a text block in any position alongside a
-        guardContent block currently passes through unwrapped.
-        """
+        """Wrap the first user message's text blocks in guardContent.
+        If that message already has a guardContent block, every text block in it passes through unguarded."""
         if not self._guardrail_id or not messages:
             return messages
         out = []

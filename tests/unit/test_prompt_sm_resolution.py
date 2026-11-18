@@ -1,9 +1,6 @@
-"""Bring-your-own-prompt resolution: inline env text > SM secret name >
-bundled disk default. The SM path lets a repo (e.g. deequ) keep its
-language-tuned prompts while consuming the shared engine; an empty config
-falls back to Shadow's bundled language-agnostic prompts.
+"""Prompt resolution: inline env text > SM secret name > bundled disk default.
 
-SM fetches are mocked — these tests never touch real AWS.
+SM fetches are mocked; no test touches real AWS.
 """
 import logging
 
@@ -32,7 +29,7 @@ def test_disk_default_when_nothing_set(monkeypatch):
     text, source = prompts_mod._resolve_prompt(
         "PR_INVESTIGATOR_PROMPT", "pr-investigator.txt")
     assert source == "file:prompts/pr-investigator.txt"
-    assert text  # the bundled prompt is non-empty
+    assert text
 
 
 def test_sm_name_used_when_set(monkeypatch):
@@ -46,7 +43,6 @@ def test_sm_name_used_when_set(monkeypatch):
 
 
 def test_inline_env_beats_sm(monkeypatch):
-    # Inline text takes precedence over an SM name if both are set.
     monkeypatch.setenv("PR_REPORTER_PROMPT", "INLINE REPORTER")
     monkeypatch.setenv("SM_PR_REPORTER_PROMPT", "deequ-bot/pr-reporter-prompt")
     _stub_sm(monkeypatch, {"deequ-bot/pr-reporter-prompt": "SM REPORTER"})
@@ -57,12 +53,10 @@ def test_inline_env_beats_sm(monkeypatch):
 
 
 def test_sm_miss_fails_closed_not_disk_fallback(monkeypatch):
-    # A configured-but-unresolvable SM name must return "" (fail closed),
-    # NOT silently fall through to the bundled disk prompt — otherwise a
-    # misconfigured secret masks as a working (wrong) prompt.
+    # Falling back to disk would mask a misconfigured secret as a working (wrong) prompt.
     monkeypatch.delenv("PR_INVESTIGATOR_PROMPT", raising=False)
     monkeypatch.setenv("SM_PR_INVESTIGATOR_PROMPT", "deequ-bot/typo-name")
-    _stub_sm(monkeypatch, {})  # every fetch misses
+    _stub_sm(monkeypatch, {})
     text, source = prompts_mod._resolve_prompt(
         "PR_INVESTIGATOR_PROMPT", "pr-investigator.txt")
     assert text == ""
@@ -70,7 +64,6 @@ def test_sm_miss_fails_closed_not_disk_fallback(monkeypatch):
 
 
 def test_read_from_sm_returns_empty_on_boto_failure(monkeypatch):
-    # No AWS creds / boto import path errors → "" (fail closed), no raise.
     prompts_mod._sm_cache.clear()
 
     class _Boom:
@@ -81,35 +74,30 @@ def test_read_from_sm_returns_empty_on_boto_failure(monkeypatch):
 
 
 def test_commit_prompt_sm_miss_falls_back_to_disk(monkeypatch):
-    # Commit prompts are NOT fail-closed (getters guard with `or None`). Since
-    # prompt_sm_prefix sets all five SM_* names together, an adopter who only
-    # created the three core secrets must not silently lose the commit phase —
-    # an SM miss on a commit prompt falls back to the bundled disk prompt.
+    # An adopter with only the core secrets must not lose the commit phase.
     monkeypatch.delenv("PR_INVESTIGATOR_COMMIT_PROMPT", raising=False)
     monkeypatch.setenv("SM_PR_INVESTIGATOR_COMMIT_PROMPT", "deequ-bot/missing")
-    _stub_sm(monkeypatch, {})  # commit secret does not exist
+    _stub_sm(monkeypatch, {})
     text, source = prompts_mod._resolve_prompt(
         "PR_INVESTIGATOR_COMMIT_PROMPT", "pr-investigator-commit.txt",
         sm_fallback_to_disk=True)
-    assert text  # bundled disk commit prompt is non-empty
+    assert text
     assert source == "file:prompts/pr-investigator-commit.txt"
 
 
 def test_core_prompt_sm_miss_does_NOT_fall_back(monkeypatch):
-    # Contrast: core prompts must fail closed, not fall back — a missing core
-    # secret is a misconfig that should ESCALATE, not silently run the default.
+    # A missing core secret is a misconfig that must escalate, not silently run the default.
     monkeypatch.delenv("PR_CRITIC_PROMPT", raising=False)
     monkeypatch.setenv("SM_PR_CRITIC_PROMPT", "deequ-bot/missing")
     _stub_sm(monkeypatch, {})
     text, source = prompts_mod._resolve_prompt(
-        "PR_CRITIC_PROMPT", "pr-critic.txt")  # sm_fallback_to_disk defaults False
+        "PR_CRITIC_PROMPT", "pr-critic.txt")
     assert text == ""
     assert source == "sm:deequ-bot/missing"
 
 
 def test_commit_prompt_sm_hit_returns_sm_text_not_disk(monkeypatch):
-    # Fallback-enabled must still PREFER SM text when the secret HITS —
-    # enabling disk-fallback must not accidentally always use disk.
+    # Enabling disk fallback must not make disk win over an SM hit.
     monkeypatch.delenv("PR_CRITIC_COMMIT_PROMPT", raising=False)
     monkeypatch.setenv("SM_PR_CRITIC_COMMIT_PROMPT", "deequ-bot/pr-critic-commit-prompt")
     _stub_sm(monkeypatch, {"deequ-bot/pr-critic-commit-prompt": "CUSTOM COMMIT NUDGE"})
@@ -120,8 +108,7 @@ def test_commit_prompt_sm_hit_returns_sm_text_not_disk(monkeypatch):
 
 
 def test_read_from_sm_binary_only_secret_returns_empty(monkeypatch):
-    # A SecretBinary-only secret has no SecretString key → "" (treated as miss),
-    # no crash. Also covers SecretString present-but-None via the `or ""`.
+    # Covers both a missing SecretString key and SecretString present-but-None.
     prompts_mod._sm_cache.clear()
 
     class _Client:
@@ -137,18 +124,15 @@ def test_read_from_sm_binary_only_secret_returns_empty(monkeypatch):
             return _Client(self._resp)
 
     import sys
-    # binary-only: no SecretString key
     monkeypatch.setitem(sys.modules, "boto3", _Boto({"SecretBinary": b"\x00"}))
     assert prompts_mod._read_from_sm("deequ-bot/binary") == ""
     prompts_mod._sm_cache.clear()
-    # SecretString explicitly None
     monkeypatch.setitem(sys.modules, "boto3", _Boto({"SecretString": None}))
     assert prompts_mod._read_from_sm("deequ-bot/nullstr") == ""
 
 
 def test_sm_cache_memoizes_hit_but_not_miss(monkeypatch):
-    # The cache's whole point: a successful fetch is fetched once; a failure
-    # is NOT cached so a transient error doesn't poison later reads.
+    # A miss is not cached, so a transient error cannot poison later reads.
     prompts_mod._sm_cache.clear()
     calls = {"n": 0}
 
@@ -160,7 +144,7 @@ def test_sm_cache_memoizes_hit_but_not_miss(monkeypatch):
             return {"SecretString": self.outer.mode}
 
     class _Boto:
-        mode = ""  # start: miss (empty)
+        mode = ""
         def client(self, *a, **k):
             return _Client(self)
 
@@ -168,25 +152,20 @@ def test_sm_cache_memoizes_hit_but_not_miss(monkeypatch):
     import sys
     monkeypatch.setitem(sys.modules, "boto3", boto)
 
-    # First: empty → not cached.
     assert prompts_mod._read_from_sm("deequ-bot/x") == ""
     assert calls["n"] == 1
-    # Second: still not cached (miss not memoized) → re-fetches; now returns text.
     boto.mode = "RECOVERED"
     assert prompts_mod._read_from_sm("deequ-bot/x") == "RECOVERED"
     assert calls["n"] == 2
-    # Third: now cached → no new fetch.
     assert prompts_mod._read_from_sm("deequ-bot/x") == "RECOVERED"
     assert calls["n"] == 2
 
 
 def test_provenance_commit_sm_miss_labeled_file_not_sm(monkeypatch):
-    # THE invariant the _ACTIVE_PROMPTS sm_fallback field exists to guarantee:
-    # a commit-prompt SM miss runs on the bundled disk prompt, so provenance
-    # MUST label it file:, not sm: — the audit rollup reflects what ran.
+    # A commit-prompt SM miss runs on the disk prompt, so provenance must say file:, not sm:.
     monkeypatch.delenv("PR_CRITIC_COMMIT_PROMPT", raising=False)
     monkeypatch.setenv("SM_PR_CRITIC_COMMIT_PROMPT", "deequ-bot/missing-commit")
-    _stub_sm(monkeypatch, {})  # commit secret misses
+    _stub_sm(monkeypatch, {})
     prov = prompts_mod.compute_prompt_provenance()
     cc = next(e for e in prov["prompts"] if e["stage"] == "critic_commit")
     assert cc["source"] == "file:prompts/pr-critic-commit.txt"
@@ -194,32 +173,26 @@ def test_provenance_commit_sm_miss_labeled_file_not_sm(monkeypatch):
 
 
 def test_whitespace_only_sm_content_normalized_to_empty_fails_closed(monkeypatch):
-    # A whitespace-only secret must be treated as absent, not run the reviewer
-    # with a blank system prompt. Core prompt (no fallback) → "" so the
-    # fail-closed guard fires.
+    # A blank secret must not become a blank system prompt.
     monkeypatch.delenv("PR_INVESTIGATOR_PROMPT", raising=False)
     monkeypatch.setenv("SM_PR_INVESTIGATOR_PROMPT", "deequ-bot/pr-investigator-prompt")
     _stub_sm(monkeypatch, {"deequ-bot/pr-investigator-prompt": "   \n\t  "})
     text, source = prompts_mod._resolve_prompt(
         "PR_INVESTIGATOR_PROMPT", "pr-investigator.txt")
-    assert text == ""  # normalized, NOT the whitespace → guard fails closed
+    assert text == ""
     assert source == "sm:deequ-bot/pr-investigator-prompt"
 
 
 def test_whitespace_only_inline_env_ignored(monkeypatch):
-    # A whitespace-only inline override must not win over SM/disk.
     monkeypatch.setenv("PR_CRITIC_PROMPT", "   ")
     monkeypatch.delenv("SM_PR_CRITIC_PROMPT", raising=False)
     text, source = prompts_mod._resolve_prompt("PR_CRITIC_PROMPT", "pr-critic.txt")
-    # falls through to the bundled disk prompt (non-empty), not the "   "
     assert text and text.strip()
     assert source == "file:prompts/pr-critic.txt"
 
 
 def test_whitespace_only_sm_name_treated_as_unset(monkeypatch):
-    # A whitespace-only SM_<var> (e.g. a whitespace prompt_sm_prefix) must be
-    # treated as "no SM configured" → bundled disk default, not a guaranteed
-    # miss that fails closed.
+    # A whitespace prompt_sm_prefix must mean "no SM configured", not a guaranteed miss.
     monkeypatch.delenv("PR_REPORTER_PROMPT", raising=False)
     monkeypatch.setenv("SM_PR_REPORTER_PROMPT", "   ")
     text, source = prompts_mod._resolve_prompt("PR_REPORTER_PROMPT", "pr-reporter.txt")
@@ -228,12 +201,11 @@ def test_whitespace_only_sm_name_treated_as_unset(monkeypatch):
 
 
 def test_real_prompt_returned_byte_for_byte(monkeypatch):
-    # Presence is decided on .strip(), but the ORIGINAL bytes (incl. trailing
-    # newline) must be returned so provenance hashes exactly what ran.
+    # Provenance hashes what ran, so the unstripped text must come back.
     monkeypatch.setenv("PR_CRITIC_PROMPT", "REAL PROMPT\n")
     monkeypatch.delenv("SM_PR_CRITIC_PROMPT", raising=False)
     text, _ = prompts_mod._resolve_prompt("PR_CRITIC_PROMPT", "pr-critic.txt")
-    assert text == "REAL PROMPT\n"  # not stripped
+    assert text == "REAL PROMPT\n"
 
 
 class _ExcWithResponse(Exception):
@@ -248,26 +220,23 @@ class _ExcResponseRaises(Exception):
 
 
 @pytest.mark.parametrize("exc, expected", [
-    (RuntimeError("no response attr"), ""),                       # response absent
-    (_ExcWithResponse(None), ""),                                 # response None
-    (_ExcWithResponse(["not", "a", "dict"]), ""),                 # response non-dict
-    (_ExcWithResponse({}), ""),                                   # no Error key
-    (_ExcWithResponse({"Error": "boom"}), ""),                    # Error non-dict
-    (_ExcWithResponse({"Error": {}}), ""),                        # Error missing Code
-    (_ExcWithResponse({"Error": {"Code": 500}}), ""),             # Code non-str
+    (RuntimeError("no response attr"), ""),
+    (_ExcWithResponse(None), ""),
+    (_ExcWithResponse(["not", "a", "dict"]), ""),
+    (_ExcWithResponse({}), ""),
+    (_ExcWithResponse({"Error": "boom"}), ""),
+    (_ExcWithResponse({"Error": {}}), ""),
+    (_ExcWithResponse({"Error": {"Code": 500}}), ""),
     (_ExcWithResponse({"Error": {"Code": "AccessDeniedException"}}), "AccessDeniedException"),
-    (_ExcResponseRaises(), ""),                                   # .response itself raises
+    (_ExcResponseRaises(), ""),
 ])
 def test_clienterror_code_is_total(exc, expected):
-    # A raise here would fire INSIDE _read_from_sm's fail-closed except and
-    # defeat the whole guarantee. It must extract-or-"" for every shape, never
-    # raise.
+    # A raise here would fire inside _read_from_sm's fail-closed except and defeat it.
     assert prompts_mod._clienterror_code(exc) == expected
 
 
 def test_read_from_sm_logs_error_code_on_clienterror(monkeypatch, caplog):
-    # A real ClientError-shaped failure returns "" (fail closed) AND surfaces
-    # the botocore Code so an operator can tell AccessDenied from NotFound.
+    # The logged Code lets an operator tell AccessDenied from NotFound.
     prompts_mod._sm_cache.clear()
 
     class _Client:
@@ -289,8 +258,7 @@ def test_read_from_sm_logs_error_code_on_clienterror(monkeypatch, caplog):
 
 
 def test_whitespace_only_disk_prompt_normalized_to_empty(monkeypatch):
-    # Clobbered-install case: a bundled prompt file that is whitespace-only must
-    # normalize to "" so the fail-closed guard fires, not run the reviewer blank.
+    # A clobbered install must not run the reviewer with a blank prompt.
     monkeypatch.delenv("PR_INVESTIGATOR_PROMPT", raising=False)
     monkeypatch.delenv("SM_PR_INVESTIGATOR_PROMPT", raising=False)
     monkeypatch.setattr(prompts_mod, "_read_from_disk", lambda fn: "   \n\t ")
@@ -310,10 +278,7 @@ def test_provenance_labels_sm_source(monkeypatch):
     assert critic["loaded"] is True
 
 
-# --- Issue / followup surfaces: the whole bot honors prompt_sm_prefix, not
-# just PR review. These three getters are fail-closed (sm_fallback=False), so
-# an SM miss must return "" (→ ESCALATE) and NOT silently run the bundled
-# default on a customer-visible reply.
+# Issue/followup getters are fail-closed: a miss must not run the default on a customer-visible reply.
 @pytest.mark.parametrize("getter, env_var, sm_name, filename", [
     ("get_issue_prompt", "ISSUE_CLASSIFY_PROMPT",
      "deequ-bot/issue-classify-prompt", "issue-classify.txt"),
@@ -335,11 +300,9 @@ def test_issue_followup_sm_hit_used(monkeypatch, getter, env_var, sm_name, filen
     ("get_followup_prompt", "FOLLOWUP_PROMPT", "deequ-bot/followup-prompt"),
 ])
 def test_issue_followup_sm_miss_fails_closed(monkeypatch, getter, env_var, sm_name):
-    # Configured-but-missing SM secret → "" (fail closed), NOT the bundled disk
-    # default. Mirrors the PR core-prompt contract.
     monkeypatch.delenv(env_var, raising=False)
     monkeypatch.setenv(f"SM_{env_var}", sm_name)
-    _stub_sm(monkeypatch, {})  # every fetch misses
+    _stub_sm(monkeypatch, {})
     assert getattr(prompts_mod, getter)() == ""
 
 
@@ -349,7 +312,6 @@ def test_issue_followup_sm_miss_fails_closed(monkeypatch, getter, env_var, sm_na
     ("FOLLOWUP_PROMPT", "followup.txt"),
 ])
 def test_issue_followup_disk_default_when_unset(monkeypatch, env_var, filename):
-    # No inline, no SM → bundled disk default (non-empty), source labeled file:.
     monkeypatch.delenv(env_var, raising=False)
     monkeypatch.delenv(f"SM_{env_var}", raising=False)
     text, source = prompts_mod._resolve_prompt(env_var, filename)
@@ -358,8 +320,6 @@ def test_issue_followup_disk_default_when_unset(monkeypatch, env_var, filename):
 
 
 def test_issue_followup_provenance_sm_source(monkeypatch):
-    # A wired SM override on the issue path is labeled sm:<name> in provenance,
-    # so the audit rollup reflects the custom issue-triage prompt that ran.
     monkeypatch.delenv("ISSUE_CLASSIFY_PROMPT", raising=False)
     monkeypatch.setenv("SM_ISSUE_CLASSIFY_PROMPT", "deequ-bot/issue-classify-prompt")
     _stub_sm(monkeypatch, {"deequ-bot/issue-classify-prompt": "SCALA ISSUE TRIAGE"})

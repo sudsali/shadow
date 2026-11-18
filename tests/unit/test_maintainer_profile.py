@@ -103,6 +103,7 @@ def test_diff_chunks_keep_largest_files_over_the_cap():
 class _Cfg:
     def __init__(self, profile):
         self.review_profile, self.codebase_test_dir, self.per_file_max_files = profile, "", 12
+        self.agent_max_diff_chars = 100_000
 
 
 def _fake_run(calls):
@@ -132,8 +133,8 @@ def test_maintainer_profile_stops_starting_loops_near_the_deadline(monkeypatch):
     calls = []
     monkeypatch.setattr(agent_loop, "run", _fake_run(calls))
     monkeypatch.setattr(main.time, "monotonic", lambda: 1000.0)
-    main._run_investigator(_Cfg("maintainer"), DIFF, user_prompt="unused", pipeline_deadline=1000.0 + 100)
-    assert calls == []
+    result = main._run_investigator(_Cfg("maintainer"), DIFF, user_prompt="unused", pipeline_deadline=1000.0 + 100)
+    assert calls == [] and result.error == "per_file_deadline"
 
 
 def test_profile_config_defaults_and_validation(monkeypatch):
@@ -174,8 +175,7 @@ def test_maintainer_profile_reads_its_own_secret_then_the_bundled_prompt(monkeyp
     try:
         prompts.set_profile("maintainer")
         assert prompts._resolve_prompt("PR_CRITIC_PROMPT", "pr-critic.txt") == ("maintainer secret", "sm:bot/pr-critic-maintainer-prompt")
-        text, source = prompts._resolve_prompt("PR_REPORTER_PROMPT", "pr-reporter.txt")
-        assert source == "file:prompts/pr-reporter-maintainer.txt" and text.strip()
+        assert prompts._resolve_prompt("PR_REPORTER_PROMPT", "pr-reporter.txt") == ("", "sm:bot/pr-reporter-maintainer-prompt")
         assert prompts._resolve_prompt("PR_INVESTIGATOR_PROMPT", "pr-investigator.txt") == ("adopter investigator", "sm:bot/pr-investigator-prompt")
     finally:
         prompts.set_profile("precise")
@@ -225,7 +225,7 @@ def test_review_posts_multi_line_comment_only_within_one_hunk(monkeypatch, gh):
     def fake_post(url, headers=None, json=None, timeout=None):
         captured["payload"] = json
         return Resp()
-    monkeypatch.setattr(gc, "_retry_request", lambda fn: fn())
+    monkeypatch.setattr(gc, "_retry_request", lambda fn, **_: fn())
     monkeypatch.setattr(gc.requests, "post", fake_post)
     gh.post_pr_review(1, "summary", [{"file": "a.py", "line": 12, "start_line": 10, "comment": "in hunk"},
                                      {"file": "a.py", "line": 20, "start_line": 12, "comment": "crosses hunks"}])

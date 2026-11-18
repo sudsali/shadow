@@ -1,8 +1,4 @@
-"""Pytest fixtures shared across unit / integration / contract suites.
-
-Adds the bot's source tree to sys.path so suites can `from shadow import …`
-without a packaged install.
-"""
+"""Adds the bot's source tree to sys.path so suites can import shadow without a packaged install."""
 import sys
 from pathlib import Path
 

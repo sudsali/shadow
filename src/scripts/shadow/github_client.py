@@ -8,35 +8,38 @@ import requests
 
 logger = logging.getLogger("shadow")
 
-# GitHub returns 422 above 65,536 UTF-16 code units on comment/review bodies.
-# Python str length counts CODEPOINTS — a body of 65k emoji codepoints can
-# exceed 130k UTF-16 units and 422 even though `len(body) == 65000`. Truncate
-# by UTF-16 code units to match what GitHub actually counts.
+# GitHub 422s bodies above 65,536 UTF-16 units; len() counts codepoints, so emoji undercount.
 _GITHUB_COMMENT_MAX_UNITS = 65_536
 _COMMENT_TRUNCATE_AT_UNITS = 64_000
+_MAX_RUN_PAGES = 5  # 500 runs/window; more than that and the cap is already far exceeded
 _COMMENT_TRUNCATE_MARKER = "\n\n_… [truncated by Shadow at 64,000 chars; see workflow artifact for full output]_"
 
 
-# Maximum total wait when respecting rate-limit Reset headers; longer than
-# this and we surface the failure rather than block the act() process.
+# Cap on one rate-limit wait; longer resets surface the failure instead of blocking act().
 _MAX_RETRY_WAIT_SECONDS = 60
 _DEFAULT_MAX_ATTEMPTS = 3
 _DEFAULT_BASE_DELAY_S = 1.0
+_MAX_PAGES = 10
+# The map is pasted whole into the system prompt; a huge repo would make Bedrock reject every call.
+_MAX_CODEBASE_MAP_CHARS = 50_000
 
 
 def _is_rate_limited(resp):
-    """True iff the response is a GitHub rate-limit 403 (X-RateLimit-Remaining=0).
-    Distinguishes from a 403 due to permissions, which won't recover by retry."""
+    """True for GitHub's primary (403, X-RateLimit-Remaining=0) and secondary (429, or 403 with
+    Retry-After) rate limits. A permission 403 won't recover by retry."""
+    if resp.status_code == 429:
+        return True
     if resp.status_code != 403:
         return False
-    remaining = resp.headers.get("X-RateLimit-Remaining")
-    return remaining is not None and remaining == "0"
+    return resp.headers.get("X-RateLimit-Remaining") == "0" or "Retry-After" in resp.headers
 
 
 def _retry_delay(resp, attempt, base_delay):
-    """Compute backoff: exponential, capped, with rate-limit Reset awareness.
-    Returns 0 if Reset header is bogus (negative or in distant past)."""
+    """Return the uncapped backoff in seconds, honoring Retry-After and X-RateLimit-Reset."""
     base = base_delay * (2 ** attempt)
+    retry_after = resp.headers.get("Retry-After") if resp is not None else None
+    if retry_after and retry_after.isdigit():
+        return max(base, int(retry_after))
     reset = resp.headers.get("X-RateLimit-Reset") if resp is not None else None
     try:
         reset_at = int(reset) if reset else 0
@@ -45,54 +48,40 @@ def _retry_delay(resp, attempt, base_delay):
     if reset_at:
         wait = reset_at - time.time()
         if wait > 0:
-            return min(max(base, wait), _MAX_RETRY_WAIT_SECONDS)
-    return min(base, _MAX_RETRY_WAIT_SECONDS)
+            return max(base, wait)
+    return base
 
 
 def _retry_request(func, max_attempts=_DEFAULT_MAX_ATTEMPTS,
-                   base_delay=_DEFAULT_BASE_DELAY_S, sleep_fn=None):
-    """Run `func()` returning a Response; retry on 5xx and rate-limit 403.
-
-    Connection / Timeout errors retry transparently. Other exceptions
-    propagate. Returns the final Response on exhaustion (which may be a
-    5xx — caller decides whether to treat as success). sleep_fn defaults
-    to time.sleep but is resolved at call time so tests can monkeypatch
-    `time.sleep` on the module.
-    """
+                   base_delay=_DEFAULT_BASE_DELAY_S, sleep_fn=None, idempotent=True):
+    """Run `func()` and return its last Response, retrying rate limits, plus 5xx and connection errors when idempotent.
+    Non-idempotent calls skip 5xx retries and retry only connect timeouts; the last Response may be a 5xx."""
     if sleep_fn is None:
         sleep_fn = time.sleep
-    last_resp = None
-    last_exc = None
     for attempt in range(max_attempts):
         try:
             resp = func()
         except (requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout) as e:
-            last_exc = e
+            # A POST may have landed before a read timeout or reset; only a connect timeout is safe to resend.
+            if not idempotent and not isinstance(e, requests.exceptions.ConnectTimeout):
+                raise
             if attempt < max_attempts - 1:
                 sleep_fn(min(base_delay * (2 ** attempt), _MAX_RETRY_WAIT_SECONDS))
                 continue
             raise
-        last_resp = resp
-        # 5xx: server-side transient; retry.
-        # 403 with X-RateLimit-Remaining=0: API rate limit; respect Reset.
-        # Everything else: return as-is (success, 4xx user error, etc.).
-        if resp.status_code >= 500 or _is_rate_limited(resp):
-            if attempt < max_attempts - 1:
-                sleep_fn(_retry_delay(resp, attempt, base_delay))
-                continue
+        rate_limited = _is_rate_limited(resp)
+        if ((resp.status_code >= 500 and idempotent) or rate_limited) and attempt < max_attempts - 1:
+            delay = _retry_delay(resp, attempt, base_delay)
+            if rate_limited and delay > _MAX_RETRY_WAIT_SECONDS:
+                return resp
+            sleep_fn(min(delay, _MAX_RETRY_WAIT_SECONDS))
+            continue
         return resp
-    return last_resp
 
 
 def _truncate_comment_body(body):
-    """Truncate by UTF-16 code-unit count so GitHub's 65,536-unit cap is
-    actually respected even when the body contains supplementary-plane
-    codepoints (emoji, CJK extensions). Each such codepoint occupies 2
-    UTF-16 code units; counting Python str length undercounts by ~2× in
-    the worst case and lets a perfectly emoji-heavy body trigger 422.
-
-    Non-string input → "" (defensive; GitHub API needs a string)."""
+    """Return body truncated by UTF-16 units to fit GitHub's cap; non-strings become ""."""
     if not isinstance(body, str):
         return ""
     if not body:
@@ -127,27 +116,33 @@ class GitHubClient:
     def get_issue(self, number):
         return self._get(f"/repos/{self._repo}/issues/{number}")
 
-    def get_comments(self, number, max_pages=10):
-        comments = []
-        page = 1
-        while page <= max_pages:
-            batch = self._get(f"/repos/{self._repo}/issues/{number}/comments?per_page=100&page={page}")
+    def _paginate(self, path, fail_if_capped=False):
+        """Return all items, or None if any page fetch failed so a failure never reads as "no data"."""
+        items = []
+        for page in range(1, _MAX_PAGES + 1):
+            batch = self._get(f"{path}?per_page=100&page={page}")
+            if batch is None:
+                return None
             if not batch:
                 break
-            comments.extend(batch)
+            items.extend(batch)
             if len(batch) < 100:
                 break
-            page += 1
-        return comments
+        else:
+            if fail_if_capped:
+                logger.warning("%s has more than %d items; refusing a list that may miss the newest", path, len(items))
+                return None
+        return items
+
+    def get_comments(self, number):
+        # Oldest-first, so a capped list drops the newest comments that the follow-up guards read.
+        return self._paginate(f"/repos/{self._repo}/issues/{number}/comments", fail_if_capped=True)
 
     def get_pr(self, number):
         return self._get(f"/repos/{self._repo}/pulls/{number}")
 
     def get_pr_diff(self, number):
-        """Fetch the unified diff for a PR. Returns text on success, None on
-        any failure (caller distinguishes empty diff from fetch failure —
-        a silent empty fetch on a 5xx would let analyze() RESPOND with
-        'No issues found' on a transient outage)."""
+        """Return the PR's unified diff, or None on any failure; never "" for a failure, which would read as clean."""
         headers = {**self._headers, "Accept": "application/vnd.github.v3.diff"}
         try:
             resp = _retry_request(lambda: requests.get(
@@ -164,11 +159,7 @@ class GitHubClient:
             return None
 
     def get_compare_diff(self, base_sha, head_sha):
-        """Fetch the diff between two commits using the Compare API.
-        Returns text on success, None on any failure (e.g. force-push where
-        base_sha no longer exists, or a transient 5xx). The caller must
-        distinguish None (fetch error) from "" (empty diff is unreachable
-        for a real Compare result, so used here only for missing-input)."""
+        """Return the base...head diff, None on fetch failure (e.g. force-pushed base), "" only for a missing SHA."""
         if not base_sha or not head_sha:
             return ""
         headers = {**self._headers, "Accept": "application/vnd.github.v3.diff"}
@@ -187,15 +178,17 @@ class GitHubClient:
             return None
 
     def get_ci_status(self, sha):
-        """Check commit statuses and check runs. Returns (passed, summary).
-        passed: True (all green), False (something failed), None (pending/unknown)."""
+        """Return (passed, summary): True all green, False something failed, None pending or unknown."""
         status = self._get(f"/repos/{self._repo}/commits/{sha}/status")
         if status is None:
             return None, "CI status unavailable"
         combined_state = status.get("state", "pending")
 
-        check_data = self._get(f"/repos/{self._repo}/commits/{sha}/check-runs")
-        runs = check_data.get("check_runs", []) if check_data else []
+        check_data = self._get(f"/repos/{self._repo}/commits/{sha}/check-runs?per_page=100")
+        if check_data is None:
+            return None, "CI status unavailable"  # unread check runs must not read as green
+        runs = check_data.get("check_runs", [])
+        unread = check_data.get("total_count", len(runs)) - len(runs)
 
         workflow_name = os.getenv("GITHUB_WORKFLOW", "")
         bot_prefix = workflow_name.lower() + " / " if workflow_name else ""
@@ -215,80 +208,45 @@ class GitHubClient:
 
         if failed:
             return False, f"CI failing: {', '.join(failed)}"
+        if isinstance(unread, int) and unread > 0:
+            pending.append(f"{unread} more checks not read")
         if pending:
             return None, f"CI pending: {', '.join(pending)}"
         if combined_state == "failure":
             return False, "CI failing (status checks)"
-        if combined_state == "pending":
+        # GitHub reports "pending" with total_count 0 when a commit has only check runs and no statuses.
+        if combined_state == "pending" and status.get("total_count", 1):
             return None, "CI pending (status checks)"
         return True, "CI passed"
 
-    def get_pr_files(self, number, max_pages=10):
-        """Paginate through PR files. Default max_pages=10 caps at 1000
-        files (per_page=100 × 10) so a 5000-file PR doesn't burn the
-        wall-clock budget here. Below 30 files this fits in one page."""
-        files = []
-        page = 1
-        while page <= max_pages:
-            batch = self._get(
-                f"/repos/{self._repo}/pulls/{number}/files?per_page=100&page={page}"
-            )
-            if not batch:
-                break
-            files.extend(batch)
-            if len(batch) < 100:
-                break
-            page += 1
-        return files
+    def get_pr_files(self, number):
+        """Return the PR's files (None on failure), capped at _MAX_PAGES x 100 so a huge PR cannot burn the budget."""
+        return self._paginate(f"/repos/{self._repo}/pulls/{number}/files")
 
-    def get_pr_review_comments(self, number, max_pages=10):
-        comments = []
-        page = 1
-        while page <= max_pages:
-            batch = self._get(f"/repos/{self._repo}/pulls/{number}/comments?per_page=100&page={page}")
-            if not batch:
-                break
-            comments.extend(batch)
-            if len(batch) < 100:
-                break
-            page += 1
-        return comments
+    def get_pr_review_comments(self, number):
+        return self._paginate(f"/repos/{self._repo}/pulls/{number}/comments")
 
     def count_recent_workflow_runs_for_item(self, item_number,
                                             since_minutes=60):
-        """Count prior runs of *this* workflow in the last N minutes that
-        targeted the same PR/issue, excluding the in-flight current run.
-        Returns int on success, None on API error (caller fails open).
-
-        Resolves "this workflow" via env GITHUB_WORKFLOW (the workflow's
-        display name from GitHub Actions). Adopters use arbitrary caller
-        filenames (`shadow.yml`, `pr-review.yml`, …), so a per-workflow-id
-        endpoint cannot be hard-coded — we query all repo runs and filter.
-
-        Match logic:
-          - Same workflow: run.name == GITHUB_WORKFLOW
-          - Same item (PR): run.pull_requests contains a PR with .number == item_number
-          - Same item (issue/issue_comment): name OR display_title contains `#<n>`
-          - Exclude current run: run.id != GITHUB_RUN_ID
-
-        The issue/issue_comment match works ONLY when the adopter's caller
-        workflow embeds the item number via `run-name:` (the reusable
-        workflow's own run-name is ignored under workflow_call). See
-        `examples/caller-workflow.yml`.
-        """
+        """Return how many other runs of this workflow hit the same item in the window, or None on API error.
+        Issue runs match only if the caller workflow puts `#<n>` in its `run-name:` (see examples/caller-workflow.yml)."""
         try:
             since = (datetime.datetime.now(datetime.timezone.utc)
                      - datetime.timedelta(minutes=since_minutes))
             since_iso = since.strftime("%Y-%m-%dT%H:%M:%SZ")
             url = f"https://api.github.com/repos/{self._repo}/actions/runs"
-            params = {"created": f">={since_iso}", "per_page": 100}
-            resp = requests.get(url, headers=self._headers, params=params,
-                                timeout=self._timeout)
-            if resp.status_code != 200:
-                logger.warning("Workflow runs API: %d", resp.status_code)
-                return None
-            data = resp.json() or {}
-            runs = data.get("workflow_runs") or []
+            runs = []
+            for page in range(1, _MAX_RUN_PAGES + 1):
+                params = {"created": f">={since_iso}", "per_page": 100, "page": page}
+                resp = _retry_request(lambda: requests.get(
+                    url, headers=self._headers, params=params, timeout=self._timeout))
+                if resp.status_code != 200:
+                    logger.warning("Workflow runs API: %d", resp.status_code)
+                    return None
+                batch = (resp.json() or {}).get("workflow_runs") or []
+                runs.extend(batch)
+                if len(batch) < 100:
+                    break
             target = str(item_number)
             this_workflow = os.getenv("GITHUB_WORKFLOW", "")
             self_run_id = os.getenv("GITHUB_RUN_ID", "")
@@ -299,8 +257,6 @@ class GitHubClient:
                     continue
                 if this_workflow and (r.get("name") or "") != this_workflow:
                     continue
-                # Strongest signal: the API attaches PR records when the
-                # event was a pull_request*. Match by number.
                 pr_match = any(
                     str((pr or {}).get("number") or "") == target
                     for pr in (r.get("pull_requests") or [])
@@ -308,8 +264,6 @@ class GitHubClient:
                 if pr_match:
                     count += 1
                     continue
-                # Issue/issue_comment paths surface the number in the name
-                # via run-name templating (`Shadow #${{ inputs.issue_number }}`).
                 name = r.get("name") or ""
                 display = r.get("display_title") or ""
                 if needle.search(name) or needle.search(display):
@@ -331,11 +285,14 @@ class GitHubClient:
             for root, dirs, files in os.walk(full_dir):
                 dirs[:] = [d for d in dirs if d not in ("examples", "__pycache__", ".git", "tests", "test")]
                 for f in files:
-                    if f.endswith(file_ext):
+                    if file_ext and f.endswith(file_ext):  # unset file_ext must not match every file
                         full = os.path.join(root, f)
                         rel = full[len(prefix):] if full.startswith(prefix) else full
                         paths.append(rel)
-            return "\n".join(sorted(paths))
+            listing = "\n".join(sorted(paths))
+            if len(listing) > _MAX_CODEBASE_MAP_CHARS:
+                listing = listing[:listing.rfind("\n", 0, _MAX_CODEBASE_MAP_CHARS + 1)]
+            return listing
         except Exception as e:
             logger.error(f"Codebase map failed: {e}")
             return ""
@@ -355,11 +312,9 @@ class GitHubClient:
         except Exception:
             return ""
 
-    def get_file_content(self, path, repo=None, ref=None):
+    def get_file_content(self, path, repo=None):
         target = repo or self._repo
         url = f"https://api.github.com/repos/{target}/contents/{path}"
-        if ref:
-            url += f"?ref={ref}"
         headers = {**self._headers, "Accept": "application/vnd.github.v3.raw"}
         try:
             resp = requests.get(url, headers=headers, timeout=self._timeout)
@@ -383,7 +338,6 @@ class GitHubClient:
                 number, len(inline_comments), event, commit_id or "(current head)")
             return True
 
-        # Get valid diff lines per file from the PR
         valid_lines = self._get_valid_diff_lines(number)
 
         valid_comments = []
@@ -409,19 +363,13 @@ class GitHubClient:
                 line_ref = f":{ic['line']}" if ic.get('line') else ""
                 body += f"\n`{ic['file']}{line_ref}` — {ic['comment']}\n"
 
-        # GitHub rejects review/issue bodies above 65,536 chars with HTTP 422.
-        # Truncate at 64K with a marker so the request still posts something
-        # actionable instead of erroring out.
         body = _truncate_comment_body(body)
         valid_comments = [
             {**c, "body": _truncate_comment_body(c["body"])} for c in valid_comments
         ]
 
         payload = {"body": body, "event": event}
-        # Pin the review to the analyzed commit. Without commit_id GitHub stamps
-        # it with the current head at post time, so a push between analyze and
-        # act would bind old-code analysis to the new head — and an auto-approve
-        # gate keying on review.commit_id == tip would then act on a mismatch.
+        # Without commit_id, a push between analyze and act binds old-code analysis to the new head.
         if commit_id:
             payload["commit_id"] = commit_id
         if valid_comments:
@@ -433,12 +381,23 @@ class GitHubClient:
                     f"https://api.github.com/repos/{self._repo}/pulls/{number}/reviews",
                     headers=self._headers, json=payload, timeout=self._timeout,
                 ),
+                idempotent=False,
             )
             if resp is not None and resp.status_code in (200, 201):
                 return True
+            if resp is not None and resp.status_code >= 500:
+                # The review may have been stored anyway; a fallback comment could duplicate it.
+                logger.error(f"PR review API failed: {resp.status_code}")
+                return False
             if resp is not None:
                 logger.error(f"PR review API failed: {resp.status_code}, falling back to comment")
                 logger.error(f"Response: {resp.text[:500]}")
+        except requests.exceptions.ConnectTimeout as e:
+            logger.error(f"PR review API failed: {type(e).__name__}, falling back to comment")
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            # The review may have landed before the reset or timeout; a fallback comment could duplicate it.
+            logger.error(f"PR review API failed after sending: {type(e).__name__}; not falling back")
+            return False
         except (requests.exceptions.RequestException, ValueError) as e:
             logger.error(f"PR review API failed: {type(e).__name__}, falling back to comment")
 
@@ -453,9 +412,8 @@ class GitHubClient:
 
     def _get_valid_diff_lines(self, number):
         """Extract valid right-side line numbers from each file's diff hunks."""
-        import re
         valid = {}
-        files = self.get_pr_files(number)
+        files = self.get_pr_files(number) or []
         for f in files:
             path = f.get("filename", "")
             patch = f.get("patch", "")
@@ -485,7 +443,7 @@ class GitHubClient:
         if self._dry_run:
             logger.info(f"[DRY RUN] Labels on #{number}: {labels}")
             return True
-        return self._post(f"/repos/{self._repo}/issues/{number}/labels", {"labels": labels})
+        return self._post(f"/repos/{self._repo}/issues/{number}/labels", {"labels": labels}, idempotent=True)
 
     def _get(self, path):
         try:
@@ -503,13 +461,14 @@ class GitHubClient:
             logger.error(f"GET {path}: {type(e).__name__}")
         return None
 
-    def _post(self, path, payload):
+    def _post(self, path, payload, idempotent=False):
         try:
             resp = _retry_request(
                 lambda: requests.post(
                     f"https://api.github.com{path}", headers=self._headers,
                     json=payload, timeout=self._timeout,
                 ),
+                idempotent=idempotent,
             )
             if resp is not None and resp.status_code in (200, 201):
                 return True

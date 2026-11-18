@@ -9,12 +9,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("shadow")
 
 
-# Built-in default model. Module-level so the cost-pricing test can assert
-# the pricing table covers it without re-encoding the literal in two places.
+# Module-level so the cost test can assert the pricing table covers it.
 _DEFAULT_MODEL = "us.anthropic.claude-opus-4-8"
-# Reporter built-in default. Haiku because the Reporter is JSON-formatting
-# only — Opus's reasoning depth is wasted there, and Haiku is the model
-# documented as the default in the README.
+# Haiku: the Reporter only formats JSON, and the README documents this default.
 _DEFAULT_REPORTER_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 
 
@@ -27,7 +24,7 @@ class Config:
         self.event_type = _require("EVENT_TYPE")
         self.event_action = os.getenv("EVENT_ACTION", "")
         self.issue_number = _require("ISSUE_NUMBER")
-        if not self.issue_number.isdigit():
+        if not re.fullmatch(r"[0-9]+", self.issue_number):
             logger.error(f"ISSUE_NUMBER must be numeric: {self.issue_number}")
             sys.exit(1)
         self.repo = _require("GITHUB_REPOSITORY")
@@ -39,8 +36,7 @@ class Config:
             shadow_config.get(yml, "models", "investigator"),
             _DEFAULT_MODEL,
         ), _DEFAULT_MODEL)
-        # Overriding only BEDROCK_MODEL_ID leaves Reporter on the Haiku default;
-        # the INFO log below makes that asymmetry visible in workflow logs.
+        # Overriding only BEDROCK_MODEL_ID leaves the Reporter on Haiku; the log below surfaces that.
         self.reporter_model_id = _scrub_model_id(shadow_config.env_or(
             "BEDROCK_REPORTER_MODEL_ID",
             shadow_config.get(yml, "models", "reporter"),
@@ -53,9 +49,7 @@ class Config:
                 "BEDROCK_REPORTER_MODEL_ID to override.",
                 self.reporter_model_id, self.bedrock_model_id,
             )
-        # Distinct knob from reporter (defaults to it): issue answers are
-        # customer-facing prose worth a stronger model, but must still support
-        # structured output over Bedrock (Haiku 4.5 / Sonnet 4.6 do; Opus does not).
+        # Override must support Bedrock structured output (Haiku 4.5 / Sonnet 4.6 do; Opus does not).
         self.issue_model_id = _scrub_model_id(shadow_config.env_or(
             "BEDROCK_ISSUE_MODEL_ID",
             shadow_config.get(yml, "models", "issue"),
@@ -76,23 +70,13 @@ class Config:
         self.kb_s3_bucket = os.getenv("KB_S3_BUCKET", "")
         self.kb_s3_key = os.getenv("KB_S3_KEY", "")
 
-        self.slack_webhook_url = os.getenv("SLACK_WEBHOOK_URL", "")
-        self.guardrail_id = os.getenv("GUARDRAIL_ID", "")
-        self.guardrail_version = os.getenv("GUARDRAIL_VERSION") or "DRAFT"
+        self.slack_webhook_url = os.getenv("SLACK_WEBHOOK_URL", "").strip()
+        self.guardrail_id = os.getenv("GUARDRAIL_ID", "").strip()
+        self.guardrail_version = os.getenv("GUARDRAIL_VERSION", "").strip() or "DRAFT"
 
-        self.dry_run = os.getenv("DRY_RUN", "false").lower() == "true"
-
-        # Default ON: a production run (DRY_RUN=false) without GUARDRAIL_ID
-        # refuses rather than run sanitizer-only. DRY_RUN bypasses;
-        # BOT_REQUIRE_GUARDRAIL=false opts out for a custom/hand-built guardrail.
-        self.require_guardrail = os.getenv(
-            "BOT_REQUIRE_GUARDRAIL", "true",
-        ).strip().lower() not in ("0", "false", "no", "off")
-        if (
-            self.require_guardrail
-            and not self.dry_run
-            and not self.guardrail_id
-        ):
+        self.dry_run = _dry_run()
+        self.require_guardrail = _require_guardrail()
+        if guardrail_gate_fails():
             logger.error(
                 "BOT_REQUIRE_GUARDRAIL=true and DRY_RUN=false but GUARDRAIL_ID "
                 "is unset. Production runs require a Bedrock guardrail. The "
@@ -104,87 +88,72 @@ class Config:
                 "https://github.com/sudsali/shadow#security-model"
             )
             sys.exit(1)
-        self.enable_slack = bool(self.slack_webhook_url)
+        # Same prefix the doctor checks; anything else would send titles in clear text or to another host.
+        self.enable_slack = self.slack_webhook_url.startswith("https://hooks.slack.com/services/")
+        if self.slack_webhook_url and not self.enable_slack:
+            logger.warning("SLACK_WEBHOOK_URL is not an https://hooks.slack.com/services/ URL; Slack escalation is off")
         self.enable_repo_search = os.getenv("ENABLE_REPO_SEARCH", "true").lower() == "true"
 
         self.upstream_repo = os.getenv("UPSTREAM_REPO", self.repo)
-        # _str_or_default forces non-string yaml values (int, list, bool) to
-        # the default — without it `file_ext: 1` crashes downstream tools.
-        self.codebase_src_dir = _str_or_default(shadow_config.env_or(
+        # Non-string yaml values (e.g. `file_ext: 1`) would crash downstream tools.
+        self.codebase_src_dir = _repo_path_or_default(shadow_config.env_or(
             "CODEBASE_SRC_DIR",
             shadow_config.get(yml, "codebase", "src_dir"),
             ".",
-        ), ".")
+        ), ".", "CODEBASE_SRC_DIR")
         self.codebase_file_ext = _str_or_default(shadow_config.env_or(
             "CODEBASE_FILE_EXT",
             shadow_config.get(yml, "codebase", "file_ext"),
             "",
         ), "")
-        self.codebase_test_dir = _str_or_default(shadow_config.env_or(
+        self.codebase_test_dir = _repo_path_or_default(shadow_config.env_or(
             "CODEBASE_TEST_DIR",
             shadow_config.get(yml, "codebase", "test_dir"),
             "",
-        ), "")
-        # Interpolated into a markdown ```{lang}``` fence; backticks or
-        # newlines from a typo close the block and leak content as prose.
+        ), "", "CODEBASE_TEST_DIR")
+        # Interpolated into a ```{lang}``` fence; a backtick or newline would close it.
         self.codebase_language = _scrub_codeblock_token(shadow_config.env_or(
             "CODEBASE_LANGUAGE",
             shadow_config.get(yml, "codebase", "language"),
             "",
         ))
 
-        # Renaming lets multiple bots coexist on one repo. Marker comments
-        # (<!-- shadow:clean -->) embed this; HTML-comment-breaking chars
-        # (<, >, --, newlines) would let an adopter typo eat real PR text.
+        # Embedded in <!-- {bot}:clean --> markers; comment-breaking chars would let a typo eat PR text.
         self.bot_name = _scrub_marker_token(shadow_config.env_or(
             "BOT_NAME",
             shadow_config.get(yml, "bot", "name"),
             "shadow",
         ), "shadow")
-        # Optional one-line attribution appended to the posted comment footer
-        # (e.g. product name + link). Empty by default so footers are unchanged.
         self.bot_attribution = _scrub_attribution(shadow_config.env_or(
             "BOT_ATTRIBUTION",
             shadow_config.get(yml, "bot", "attribution"),
             "",
         ))
-        # Posted to GitHub Labels API; reject non-strings, oversized, and
-        # whitespace-only values so a malformed yaml doesn't trigger a 422.
+        # A malformed label makes the GitHub Labels API return 422.
         self.escalate_label = _scrub_label(shadow_config.env_or(
             "BOT_ESCALATE_LABEL",
             shadow_config.get(yml, "bot", "escalate_label"),
             "needs-human",
         ), "needs-human")
-        # GitHub login the bot's comments appear under. Default matches the
-        # GHA built-in token; adopters running under a custom GitHub App or
-        # service account override via BOT_GITHUB_ACTOR env or yaml.
+        # Must match the login the bot posts as; override when running under a custom GitHub App.
         self.bot_actor = _scrub_label(shadow_config.env_or(
             "BOT_GITHUB_ACTOR",
             shadow_config.get(yml, "bot", "github_actor"),
             "github-actions[bot]",
         ), "github-actions[bot]")
-        # After this many bot replies on one issue/PR, the next user comment
-        # escalates instead of triggering another reply. Anti-abuse + cost
-        # control.
+        # Past this many replies on one item, the next user comment escalates (abuse and cost cap).
         self.max_bot_replies = _int_in_range_or_default(shadow_config.env_or(
             "BOT_MAX_REPLIES",
             shadow_config.get(yml, "bot", "max_replies"),
             2,
         ), 2, name="BOT_MAX_REPLIES (or yaml bot.max_replies)")
-        # Per-(repo, item) hourly rate limit on Shadow workflow runs. Defends
-        # against PR/issue spam triggering a fleet of expensive Bedrock calls
-        # past the per-item already_commented / max_bot_replies guards. 0
-        # disables the limit so adopters who handle this externally aren't
-        # double-gated.
+        # Per-item hourly run cap against spam-driven Bedrock spend; 0 disables it.
         self.max_runs_per_hour = _int_in_range_or_default(shadow_config.env_or(
             "BOT_MAX_RUNS_PER_HOUR",
             shadow_config.get(yml, "bot", "max_runs_per_hour"),
             20,
         ), 20, name="BOT_MAX_RUNS_PER_HOUR (or yaml bot.max_runs_per_hour)")
-        # Pre-flight diff/file-count caps. A 50-file PR ripples through
-        # Investigator → Critic → Reporter, each potentially reading 5+
-        # files; cost amplification is multiplicative. Escalating before
-        # any Bedrock call burns ~$0; a runaway pipeline burns ~$5+.
+        # Escalate oversized PRs before any Bedrock call; each agent stage multiplies their cost.
         self.max_diff_for_review = _int_env("BOT_MAX_DIFF_FOR_REVIEW_CHARS", 100_000)
         self.max_files_for_review = _int_env("BOT_MAX_FILES_FOR_REVIEW", 50)
 
@@ -199,11 +168,7 @@ class Config:
             _DEFAULT_ALLOWED_LABELS,
         )
 
-        # Default ON. BOT_AGENT_PIPELINE=0 makes PR events ESCALATE with
-        # reason `pipeline_disabled`; issue/followup paths still run their
-        # legacy issue-classify / followup prompts. To disable the bot
-        # fleet-wide, set repo/org variable SHADOW_DISABLED=true (gates
-        # both jobs in the reusable workflow).
+        # Off only escalates PRs (`pipeline_disabled`); issues still run. SHADOW_DISABLED=true stops the whole bot.
         _pipeline_env = os.getenv("BOT_AGENT_PIPELINE", "").strip().lower()
         self.agent_pipeline = _pipeline_env not in ("0", "false", "no", "off")
 
@@ -218,8 +183,7 @@ class Config:
         self.critic_max_tool_output_chars = _int_env(
             "BOT_CRITIC_MAX_TOOL_OUTPUT", 200_000,
         )
-        # _int_env handles negatives; this guards the literal `=0` case which
-        # would silently drop the diff (Investigator/Critic see empty string).
+        # 0 would silently drop the diff from Investigator/Critic.
         agent_max_diff = _int_env("BOT_AGENT_MAX_DIFF_CHARS", 200_000)
         if agent_max_diff == 0:
             logger.warning(
@@ -227,24 +191,31 @@ class Config:
             )
             agent_max_diff = 200_000
         self.agent_max_diff_chars = agent_max_diff
-        # `maintainer` adds per-file investigation, keep-by-default filtering and a severity floor.
-        profile = str(shadow_config.env_or(
-            "BOT_REVIEW_PROFILE", shadow_config.get(yml, "review", "profile"), "precise",
-        )).strip().lower()
-        if profile not in ("precise", "maintainer"):
-            logger.warning("Unknown review profile %r; using 'precise'", profile)
-            profile = "precise"
-        self.review_profile = profile
+        self.review_profile = resolve_review_profile(yml)
         self.escalate_bug_reports = str(shadow_config.env_or(
             "BOT_ESCALATE_BUG_REPORTS", shadow_config.get(yml, "bot", "escalate_bug_reports"), "true",
         )).strip().lower() not in ("0", "false", "no", "off")
         self.per_file_max_files = _int_env("BOT_PER_FILE_MAX_FILES", 12) or 12
         # Per-file loops run sequentially; 780s keeps the analyze job under its 15-minute timeout.
         self.pipeline_wall_clock_seconds = _int_env(
-            "BOT_PIPELINE_WALL_CLOCK_S", 780 if profile == "maintainer" else 480,
+            "BOT_PIPELINE_WALL_CLOCK_S", 780 if self.review_profile == "maintainer" else 480,
         )
         # Reporter latency on slow Bedrock days runs 20-45s.
         self.reporter_min_remaining_seconds = _int_env("BOT_REPORTER_MIN_REMAINING_S", 60)
+
+
+def _dry_run():
+    return os.getenv("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _require_guardrail():
+    # Default ON so a production run never silently runs sanitizer-only.
+    return os.getenv("BOT_REQUIRE_GUARDRAIL", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+def guardrail_gate_fails():
+    """True when Config() exits for a missing guardrail; doctor shares it so the two cannot disagree."""
+    return _require_guardrail() and not _dry_run() and not os.getenv("GUARDRAIL_ID", "").strip()
 
 
 def _require(name):
@@ -256,10 +227,7 @@ def _require(name):
 
 
 def _int_env(name, default):
-    """Unparseable or negative env values fall back to default (never crash
-    analyze() before an artifact is written). Negatives fall back rather than
-    pass through because every caller is a positive cost/wall-clock cap where a
-    `-1` would disable a pre-flight defense or short-circuit the pipeline."""
+    """Return the env int; unparseable or negative values fall back to default (a `-1` would disable a cap)."""
     raw = os.getenv(name)
     try:
         n = int(raw) if raw else default
@@ -280,32 +248,43 @@ def _str_or_default(val, default):
     return val if isinstance(val, str) else default
 
 
+def _repo_path_or_default(val, default, name):
+    val = _str_or_default(val, default)
+    reason = shadow_config.escapes_repo_root(val)
+    if reason:
+        logger.warning("%s rejected: %s %r; using %r", name, reason, val, default)
+        return default
+    return val
+
+
 def _scrub_codeblock_token(val):
     if not isinstance(val, str):
         return ""
     return val.replace("`", "").replace("\n", "").replace("\r", "").strip()
 
 
+def resolve_review_profile(yml):
+    """`maintainer` adds per-file investigation, keep-by-default filtering and a severity floor."""
+    profile = str(shadow_config.env_or(
+        "BOT_REVIEW_PROFILE", shadow_config.get(yml, "review", "profile"), "precise",
+    )).strip().lower()
+    if profile not in ("precise", "maintainer"):
+        logger.warning("Unknown review profile %r; using 'precise'", profile)
+        profile = "precise"
+    return profile
+
+
 def _scrub_attribution(val):
-    """Appended to comment footers OUTSIDE the sanitize() boundary, so it must
-    self-scrub to the sanitizer's standard or adopter config becomes a bypass.
-    Strips newlines/backticks/comment delimiters + injection markers, and
-    zero-width-breaks `@`/`#` so a typo can't fire mentions/issue-refs."""
+    """Return a footer-safe attribution; it is posted outside sanitize(), so it must self-scrub to that standard."""
     if not isinstance(val, str):
         return ""
     val = val.replace("\r", " ").replace("\n", " ").replace("`", "")
-    val = val.replace("<!--", "").replace("-->", "")
-    # Drop injection markers using the sanitizer's live list (single source of
-    # truth) so this can't drift out of sync as new markers are added.
-    from .sanitizer import _INJECTION_MARKERS
-    lowered = val.lower()
-    for marker in _INJECTION_MARKERS:
-        if marker in lowered:
-            val = re.sub(re.escape(marker), "", val, flags=re.IGNORECASE)
-            lowered = val.lower()
-    # Break GitHub auto-linking of @mentions / #issue-refs from a typo'd value.
-    val = val.replace("@", "@​").replace("#", "#​")
-    return val.strip()[:200]
+    # Escape rather than delete: deleting once turns `<<!--!-- x ---->>` back into a live comment.
+    val = val.replace("<", "&lt;").replace(">", "&gt;")
+    # Zero-width breaks stop @mentions and #issue-refs from firing.
+    val = val.replace("@", "@\u200b").replace("#", "#\u200b")
+    from .sanitizer import sanitize
+    return (sanitize(val) or "").strip()[:200]
 
 
 def _scrub_label(val, default):
@@ -324,9 +303,7 @@ _DEFAULT_ALLOWED_LABELS = frozenset({
 
 
 def _parse_allowed_labels(env_val, yaml_val, default):
-    """env (comma-separated) > yaml (list) > default. Entries are scrubbed like
-    posted labels; an empty/all-garbage result falls back to `default` rather
-    than silently disabling labeling."""
+    """Return env (comma-separated) > yaml list > default labels, scrubbed; an empty result falls back to default."""
     items = None
     if env_val is not None and env_val.strip():
         items = env_val.split(",")
@@ -346,12 +323,8 @@ def _parse_allowed_labels(env_val, yaml_val, default):
 
 
 def _int_in_range_or_default(val, default, *, name):
-    """int/str/wrong-type → default, clamped to [0, 100]. `0` is valid ("no
-    limit"; per-field meaning). Negatives fall back to default rather than
-    clamp to 0, which would flip rate-limit/reply semantics to "disabled" —
-    the opposite of what `-1` intends. Positives above 100 clamp to 100 (not
-    default) so BOT_MAX_RUNS_PER_HOUR=200 doesn't silently revert to 20.
-    `name` is required (keyword-only) so a caller can't drop the warning."""
+    """Return an int in [0, 100]; bad types and negatives fall back to default, values above 100 clamp to 100.
+    Negatives must not clamp to 0, which some fields read as "disabled"."""
     if isinstance(val, bool):
         logger.warning(
             "%s=%r is a bool, not an int; using default %d", name, val, default,
@@ -389,10 +362,7 @@ def _int_in_range_or_default(val, default, *, name):
 
 
 def _scrub_model_id(val, default):
-    """Bedrock model ID is interpolated into Markdown (review footer) and
-    the audit-trail artifact. Reject backticks / whitespace / control chars
-    so a yaml typo can't break the rendered comment or hide injection in
-    the provenance block."""
+    """Return the model ID without backticks, whitespace or control chars; it is rendered in Markdown and the artifact."""
     if not isinstance(val, str):
         return default
     val = "".join(
@@ -404,13 +374,8 @@ def _scrub_model_id(val, default):
 
 
 def _scrub_marker_token(val, default):
-    """Embedded in `<!-- {bot}:clean -->`. Rejects HTML-comment-breaking chars
-    and collapses `--`/`__` runs (HTML forbids `--` inside a comment, so
-    `shadow--evil` would close the envelope early). Also rejects names whose
-    rendered marker would substring-match a sanitizer injection marker (only
-    `system` does today) — NOT imported from sanitizer._INJECTION_MARKERS,
-    since that list grows and must not retroactively invalidate a deployed
-    bot_name."""
+    """Return a name safe inside `<!-- {bot}:clean -->` (no `--`), or default if its marker would trip the sanitizer.
+    The rejected suffixes are fixed here, not read from sanitizer, so new markers cannot invalidate a deployed name."""
     if not isinstance(val, str):
         return default
     val = "".join(c for c in val if c.isalnum() or c in "-_")
@@ -420,14 +385,11 @@ def _scrub_marker_token(val, default):
     val = val[:32]
     if not val:
         return default
-    _REJECTED_NAME_SUFFIXES = ("system",)
-    lower_val = val.lower()
-    for suffix in _REJECTED_NAME_SUFFIXES:
-        if lower_val == suffix or lower_val.endswith("-" + suffix) or lower_val.endswith("_" + suffix):
-            logger.warning(
-                "bot.name=%r would render a marker tripping the sanitizer; "
-                "using default %r",
-                val, default,
-            )
-            return default
+    if re.search(r"(?<![a-z])system$", val, re.IGNORECASE):
+        logger.warning(
+            "bot.name=%r would render a marker tripping the sanitizer; "
+            "using default %r",
+            val, default,
+        )
+        return default
     return val

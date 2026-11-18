@@ -1,5 +1,4 @@
-"""sanitize() records each block as a category-only event so adopters get
-operational visibility without re-leaking the value that was blocked."""
+"""sanitize() records each block as a category-only event, never the blocked value."""
 from shadow.sanitizer import (
     get_security_events,
     reset_security_events,
@@ -54,7 +53,6 @@ def test_get_returns_copy_not_reference():
     sanitize("token AKIAIOSFODNN7EXAMPLE")
     snapshot = get_security_events()
     sanitize("ghp_" + "x" * 36)
-    # Snapshot taken before second block should still be 1.
     assert len(snapshot) == 1
     assert len(get_security_events()) == 2
 

@@ -1,9 +1,4 @@
-"""_str_field is the coercion layer between model-emitted JSON and the
-downstream `.strip()` / format-string callers. The schema declares string
-fields, but a misbehaving model can emit list/dict/int/bool — passing those
-through would crash the pipeline before any artifact is written. This
-contract belongs in unit-test territory: every change to the helper must
-preserve the "non-string → empty string" guarantee."""
+"""_str_field coerces any non-string model-emitted value to "", since passing it through would crash the pipeline before an artifact is written."""
 from shadow.main import _str_field
 
 
@@ -12,14 +7,12 @@ def test_str_passthrough():
 
 
 def test_empty_str_passthrough():
-    """Empty string is still a string; don't replace with anything."""
+    """An empty string is returned unchanged."""
     assert _str_field("") == ""
 
 
 def test_bool_returns_empty():
-    """`bool` is a subclass of `int`, NOT of `str`. Lock the test so a
-    refactor that adds `int` coercion doesn't silently start emitting
-    "True"/"False" into review bodies."""
+    """A refactor adding `int` coercion must not start emitting "True"/"False" into review bodies."""
     assert _str_field(True) == ""
     assert _str_field(False) == ""
 
@@ -29,8 +22,7 @@ def test_int_returns_empty():
 
 
 def test_zero_returns_empty():
-    """0 is falsy but the same coercion path applies — must return ""
-    (not None, not 0)."""
+    """0 is falsy but still returns "", not None or 0."""
     assert _str_field(0) == ""
 
 
@@ -51,6 +43,5 @@ def test_float_returns_empty():
 
 
 def test_multiline_str_passthrough():
-    """Newlines, control chars, etc. are NOT scrubbed here — that's a
-    different layer's job. _str_field only enforces the type contract."""
+    """Newlines and control chars are not scrubbed here; only the type contract is enforced."""
     assert _str_field("a\nb\tc") == "a\nb\tc"

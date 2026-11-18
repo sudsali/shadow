@@ -1,17 +1,4 @@
-"""Spam-defense + cost-amplification protection.
-
-Two layers tested here:
-  1. Per-(repo, item) hourly rate limit (cfg.max_runs_per_hour) — caps how
-     many times a single PR/issue can spin up the workflow within an hour
-     window. Defends against a force-pushing attacker who closes/reopens
-     or edits PR title to sidestep the per-item already_commented /
-     max_bot_replies guards.
-  2. Pre-flight diff/file-count caps (cfg.max_diff_for_review,
-     cfg.max_files_for_review) — escalates oversized PRs before any
-     Bedrock call. A 50-file PR amplifies multiplicatively across
-     Investigator + Critic + Reporter; pre-flight escalation costs ~$0
-     instead of ~$5+.
-"""
+"""Config for the per-item hourly rate limit (max_runs_per_hour) and the pre-flight diff/file caps."""
 import tempfile
 from pathlib import Path
 
@@ -33,8 +20,7 @@ def _set_required_env(monkeypatch):
 
 
 def _clear_rate_env(monkeypatch):
-    """Strip any rate-limit / pre-flight-cap env vars so a previous test's
-    monkeypatch doesn't leak through autouse fixture ordering."""
+    """Strip rate-limit and pre-flight-cap env vars so earlier tests cannot leak through autouse fixture ordering."""
     for v in (
         "BOT_MAX_RUNS_PER_HOUR",
         "BOT_MAX_DIFF_FOR_REVIEW_CHARS",
@@ -43,9 +29,7 @@ def _clear_rate_env(monkeypatch):
         monkeypatch.delenv(v, raising=False)
 
 
-# --------------------------------------------------------------------------- #
 # Per-(repo, item) hourly rate limit
-# --------------------------------------------------------------------------- #
 
 
 def test_rate_limit_default_20(monkeypatch):
@@ -84,10 +68,7 @@ def test_rate_limit_env_beats_yaml(monkeypatch):
 
 
 def test_rate_limit_garbage_yaml_falls_back(monkeypatch):
-    """A yaml typo that doesn't parse as int must not silently disable the
-    cap or crash Config(). Out-of-range parsed ints clamp to the [0, 100]
-    boundary with a warning instead — see test_config_init's
-    test_max_runs_per_hour_out_of_range_clamps_with_warning."""
+    """A non-int yaml value falls back to the default instead of disabling the cap or crashing Config()."""
     _set_required_env(monkeypatch)
     for garbage in ("not-a-number", "true"):
         _clear_rate_env(monkeypatch)
@@ -101,8 +82,7 @@ def test_rate_limit_garbage_yaml_falls_back(monkeypatch):
 
 
 def test_rate_limit_zero_disables(monkeypatch):
-    """0 means 'no rate limit'. analyze() must not gate on cfg.max_runs_per_hour
-    in that case so adopters who track usage externally aren't double-gated."""
+    """0 is accepted as 'no rate limit'."""
     _set_required_env(monkeypatch)
     _clear_rate_env(monkeypatch)
     with tempfile.TemporaryDirectory() as tmp:
@@ -114,9 +94,7 @@ def test_rate_limit_zero_disables(monkeypatch):
         assert Config().max_runs_per_hour == 0
 
 
-# --------------------------------------------------------------------------- #
 # Pre-flight diff / file-count cap
-# --------------------------------------------------------------------------- #
 
 
 def test_max_diff_for_review_default(monkeypatch):

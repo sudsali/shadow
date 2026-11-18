@@ -1,11 +1,7 @@
-"""Replay bench: captured Critic + Reporter outputs from past runs are
-replayed through the deterministic post-processing layer on every CI
-build.
+"""Replay bench: captured Critic and Reporter outputs go through the deterministic post-processing layer.
 
-Not a prompt regression test (that needs Bedrock + budget). Catches
-parser, formatter, dropped-field, sanitizer, and refutation-trail
-regressions on a fixed corpus. Add a fixture when a new bug class
-surfaces in production so the same regression can't ship twice."""
+Catches parser, formatter, dropped-field, sanitizer and refutation-trail regressions; it is not a prompt test.
+"""
 import json
 import sys
 from pathlib import Path
@@ -24,9 +20,6 @@ from shadow.main import (  # noqa: E402
 )
 
 
-# ---- helpers ----
-
-
 def _read(name):
     return (FIXTURES / name).read_text()
 
@@ -35,13 +28,12 @@ def _read_json(name):
     return json.loads(_read(name))
 
 
-# ---- deequ-722: real bug, real disprove, real UPHELD ----
+# deequ-722: real bug, real disprove, real UPHELD
 
 
 def test_deequ_722_critic_overturn_rate():
     text = _read("deequ-722-critic.txt")
     rate = _critic_overturn_rate(text)
-    # 3 verdicts: 1 UPHELD, 2 OVERTURNED → 2/3 = 0.667
     assert rate == 0.667
 
 
@@ -74,12 +66,11 @@ def test_deequ_722_filter_renders_full_comment_with_trail():
     assert "evidence" not in kept[0]
 
 
-# ---- deequ-clean: nothing to post ----
+# deequ-clean: nothing to post
 
 
 def test_deequ_clean_critic_overturn_rate_none():
-    """No verdicts → None (not zero — we don't pretend an empty run is
-    a 0% overturn rate)."""
+    """No verdicts gives None, not a 0% overturn rate."""
     text = _read("deequ-clean-critic.txt")
     assert _critic_overturn_rate(text) is None
 
@@ -99,7 +90,7 @@ def test_deequ_clean_filter_yields_no_comments():
     assert kept == []
 
 
-# ---- robustness: malformed model output never crashes the pipeline ----
+# Malformed model output never crashes the pipeline
 
 
 @pytest.mark.parametrize("raw,parse_ok,expected_count", [
@@ -118,11 +109,11 @@ def test_reporter_parser_robust_against_malformed(raw, parse_ok, expected_count)
 def test_reporter_parser_drops_malformed_finding_keeps_good_ones():
     raw = json.dumps({
         "analysis": [
-            None,                                             # wrong type
+            None,
             {"file": "a.py", "line": 1, "disproved": False,
              "finding": {"severity": "BUG", "comment": "ok",
                          "evidence": ""}},
-            {"finding": "not-a-dict"},                        # bad inner shape
+            {"finding": "not-a-dict"},
             "string-instead-of-object",
         ],
     })
@@ -132,15 +123,14 @@ def test_reporter_parser_drops_malformed_finding_keeps_good_ones():
     assert comments[0]["file"] == "a.py"
 
 
-# ---- regression specifics ----
+# Filter edge cases
 
 
 def test_line_field_rejects_bool_true():
-    """isinstance(True, int) is True; without an explicit bool reject,
-    {"line": true} would post on line 1 of every file."""
+    """isinstance(True, int) is True, so a bool line must be rejected explicitly or it posts on line 1."""
     comments = [{
         "file": "src/x.py",
-        "line": True,  # not 1!
+        "line": True,
         "severity": "BUG",
         "comment": "x",
     }]
@@ -151,8 +141,7 @@ def test_line_field_rejects_bool_true():
 
 
 def test_nit_dropped_on_pr_update():
-    """is_pr_update=True drops NIT severity (author already saw on first
-    pass)."""
+    """is_pr_update=True drops NIT severity, which the author saw on the first pass."""
     comments = [
         {"file": "x.py", "line": 1, "severity": "NIT", "comment": "n"},
         {"file": "x.py", "line": 2, "severity": "BUG", "comment": "b"},
@@ -189,5 +178,5 @@ def test_refutation_trail_omitted_when_no_disprove_data():
 
 def test_refutation_trail_present_on_real_finding():
     out = _format_refutation_trail("h", "f")
-    assert "OVERTURNED" in out  # explains the disprove pattern
+    assert "OVERTURNED" in out
     assert "<details>" in out

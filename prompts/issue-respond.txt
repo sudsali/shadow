@@ -16,7 +16,7 @@ Emit a single JSON object:
 
 {
   "action": "RESPOND" | "ESCALATE",
-  "labels": ["bug" | "enhancement" | "question" | "documentation" | "help-wanted"],
+  "labels": ["<label from allowed_labels>", ...],
   "read_files": [],
   "response": "<the comment body to post on the issue, if action=RESPOND>"
 }

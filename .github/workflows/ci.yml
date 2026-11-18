@@ -26,16 +26,20 @@ jobs:
       - name: Run unit + integration + contract + replay-bench tests
         run: python -m pytest tests/ -v
 
+      - name: Audit pinned dependencies
+        continue-on-error: true  # a new advisory should not block unrelated PRs; Dependabot raises the update
+        run: |
+          pip install pip-audit==2.10.1
+          pip-audit -r requirements.txt
+
   actionlint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Lint workflow YAML
         # actionlint catches expression typos, missing inputs, perm mismatches.
-        run: |
-          curl -sLO https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
-          tar xzf actionlint_1.7.7_linux_amd64.tar.gz actionlint
-          ./actionlint -color
+        # The author's published image, instead of downloading a release binary by URL.
+        run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint@sha256:887a259a5a534f3c4f36cb02dca341673c6089431057242cdc931e9f133147e9 -color .github/workflows/*.yml examples/caller-workflow.yml examples/auto-approve.yml  # 1.7.7
 
   cfn-lint:
     runs-on: ubuntu-latest

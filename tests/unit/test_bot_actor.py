@@ -1,12 +1,4 @@
-"""cfg.bot_actor + _is_bot_comment dedup.
-
-Adopters running Shadow under a custom GitHub App or service account need
-the comment-author dedup to match their actor login, not the GHA built-in.
-The 6 sites that previously hardcoded "github-actions[bot]" silently
-flipped to "bot replies repeatedly to one issue" when an adopter swapped
-the running identity. Default still matches GHA so the existing rollout
-keeps working without yaml/env changes.
-"""
+"""cfg.bot_actor drives _is_bot_comment dedup so adopters on a custom App or service account are matched; the default is the GHA login."""
 import importlib
 import tempfile
 from pathlib import Path
@@ -73,8 +65,7 @@ def test_env_overrides_yaml(monkeypatch):
 
 
 def test_yaml_garbage_falls_back_to_default(monkeypatch):
-    """A non-string yaml value (e.g., int) must drop to the default rather
-    than crash the equality check downstream."""
+    """A non-string yaml value falls back to the default instead of crashing the equality check."""
     _set_required_env(monkeypatch)
     monkeypatch.delenv("BOT_GITHUB_ACTOR", raising=False)
     with tempfile.TemporaryDirectory() as tmp:
@@ -86,7 +77,7 @@ def test_yaml_garbage_falls_back_to_default(monkeypatch):
 
 
 class _FakeCfg:
-    """Pure stand-in so _is_bot_comment unit tests don't drag in env loading."""
+    """Stand-in that avoids env loading."""
     def __init__(self, bot_actor="github-actions[bot]"):
         self.bot_actor = bot_actor
 
@@ -99,10 +90,7 @@ def test_is_bot_comment_matches_configured_actor():
 
 
 def test_is_bot_comment_third_party_bot_does_not_match():
-    """Third-party GitHub Apps (dependabot[bot], renovate[bot], codecov[bot])
-    must not be treated as Shadow's own. A `.endswith('[bot]')` fallback
-    would let any of those trip `already_commented` and silently disable
-    review on every PR they also touch."""
+    """Third-party apps must not count as Shadow's own, or they would trip `already_commented` and disable review."""
     from shadow.main import _is_bot_comment
     cfg = _FakeCfg(bot_actor="github-actions[bot]")
     for foreign in ("dependabot[bot]", "renovate[bot]", "codecov[bot]"):
@@ -118,7 +106,7 @@ def test_is_bot_comment_human_login():
 
 
 def test_is_bot_comment_handles_null_user():
-    """GitHub returns null user for deleted accounts; must not crash."""
+    """A null user (deleted account) must not crash."""
     from shadow.main import _is_bot_comment
     cfg = _FakeCfg(bot_actor="github-actions[bot]")
     comment = {"user": None, "body": "hi"}
@@ -126,9 +114,7 @@ def test_is_bot_comment_handles_null_user():
 
 
 def test_bot_reply_count_uses_configured_actor():
-    """Counter for max_bot_replies cap must match cfg.bot_actor, not a
-    hardcoded literal — otherwise an adopter running under a custom App
-    gets unbounded replies."""
+    """The max_bot_replies counter matches cfg.bot_actor, or a custom App would get unbounded replies."""
     from shadow.main import _bot_reply_count
     cfg = _FakeCfg(bot_actor="shadow-bot[bot]")
     comments = [
@@ -139,23 +125,3 @@ def test_bot_reply_count_uses_configured_actor():
     ]
     assert _bot_reply_count(comments, cfg) == 2
 
-
-def test_already_replied_to_latest_uses_configured_actor():
-    from shadow.main import _already_replied_to_latest
-    cfg = _FakeCfg(bot_actor="shadow-bot[bot]")
-    comments = [
-        {"user": {"login": "alice"}, "body": "issue"},
-        {"user": {"login": "shadow-bot[bot]"}, "body": "reply"},
-    ]
-    assert _already_replied_to_latest(comments, cfg) is True
-
-
-def test_already_replied_to_latest_false_when_user_last():
-    from shadow.main import _already_replied_to_latest
-    cfg = _FakeCfg(bot_actor="shadow-bot[bot]")
-    comments = [
-        {"user": {"login": "alice"}, "body": "issue"},
-        {"user": {"login": "shadow-bot[bot]"}, "body": "reply"},
-        {"user": {"login": "alice"}, "body": "follow-up"},
-    ]
-    assert _already_replied_to_latest(comments, cfg) is False

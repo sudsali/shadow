@@ -19,11 +19,13 @@ Metadata:
         Parameters: [MonthlyBudgetLimit, BudgetEmailAddress, EscalationSpikeThreshold, InvocationSpikeThreshold, ApprovalSpikeThreshold, HighRiskApprovalThreshold]
       - Label: { default: "Prompt-injection guardrail" }
         Parameters: [ProvisionGuardrail]
+      - Label: { default: "Knowledge base and prompt secrets (optional)" }
+        Parameters: [KnowledgeBaseBucketName, KnowledgeBaseWriterRef, PromptSecretPrefix]
     ParameterLabels:
       GitHubOrg:                { default: "Your GitHub org or user (e.g., awslabs, sudsali)" }
       GitHubRepo:               { default: "Your repo name (use * for org-wide; audit first)" }
       ShadowSourceRepo:         { default: "Shadow source repo (sudsali/shadow upstream, or your fork)" }
-      ShadowWorkflowRef:        { default: "Shadow workflow ref pin (use * for quick start; tag or SHA for prod)" }
+      ShadowWorkflowRef:        { default: "Shadow workflow ref pin (release tag or 40-char SHA)" }
       BedrockRegion:            { default: "Bedrock region (us-east-1, us-west-2, us-east-2)" }
       MonthlyBudgetLimit:       { default: "Monthly Bedrock spend limit in USD (0 = disabled)" }
       BudgetEmailAddress:       { default: "Email for budget + anomaly-alarm notifications (also enables the alarms)" }
@@ -32,6 +34,9 @@ Metadata:
       ApprovalSpikeThreshold:   { default: "Auto-approvals/hour that trip the approval-spike alarm (default 5)" }
       HighRiskApprovalThreshold: { default: "High-risk auto-approvals/hour before alerting (default 0 = first one)" }
       ProvisionGuardrail:       { default: "Provision a Bedrock Guardrail (recommended; default ON)" }
+      KnowledgeBaseBucketName:  { default: "Knowledge-base bucket to create and grant read access to (blank = none)" }
+      KnowledgeBaseWriterRef:   { default: "Ref of your update-kb.yml workflow allowed to upload the knowledge base (blank = read-only)" }
+      PromptSecretPrefix:       { default: "Secrets Manager prefix holding your bring-your-own prompts (blank = none)" }
 
 Parameters:
   GitHubOrg:
@@ -67,20 +72,20 @@ Parameters:
   ShadowWorkflowRef:
     Type: String
     Description: >-
-      `job_workflow_ref` pin for Shadow's reusable workflow. Use `*` for
-      a quick start (any version of the workflow can assume this role).
-      For production, pin to a specific release tag or an audited 40-char
-      SHA: `refs/tags/v1.8` or `<commit-sha>`. Avoid a family wildcard like
-      `refs/tags/v1.*` for the trust pin — it auto-trusts every FUTURE v1.x
-      tag, including one an attacker who compromised upstream could push, so
-      it defeats the point of pinning. A SHA is strongest (immutable).
-    Default: "*"
+      `job_workflow_ref` pin for Shadow's reusable workflow (required): a
+      release tag such as `refs/tags/v1.10` or an audited 40-char SHA. A
+      wildcard is rejected because it would trust every future tag, including
+      one an attacker who compromised upstream could push. A SHA is strongest
+      (immutable).
+    AllowedPattern: "^(refs/tags/[A-Za-z0-9][A-Za-z0-9._-]*|[0-9a-f]{40})$"
     MinLength: 1
     MaxLength: 200
 
   BedrockRegion:
     Type: String
-    Description: Region where Bedrock model access is granted.
+    Description: >-
+      Region where Bedrock model access is granted. Deploy the stack in this same region when
+      ProvisionGuardrail is true: the guardrail is created in the stack's region.
     Default: us-east-1
     AllowedValues: [us-east-1, us-west-2, us-east-2]
 
@@ -166,12 +171,55 @@ Parameters:
     Default: "true"
     AllowedValues: ["true", "false"]
 
+  KnowledgeBaseBucketName:
+    Type: String
+    Description: >-
+      Optional. Name of the S3 bucket that holds the knowledge-base file. The stack creates it with public
+      access blocked, SSE-S3 encryption, versioning, TLS-only access and server access logs to a second bucket
+      named `<name>-logs`, and grants the role read access. To adopt a bucket that already exists, import it into
+      the stack instead of creating it. Blank creates nothing.
+    Default: ""
+    AllowedPattern: "^$|^[a-z0-9][a-z0-9.-]{1,54}[a-z0-9]$"
+
+  KnowledgeBaseWriterRef:
+    Type: String
+    Description: >-
+      Optional. Ref of your repository's own `update-kb.yml` workflow that uploads the knowledge base, for example
+      `refs/heads/main`. When set, the stack creates a separate role that only that workflow file can assume and that
+      can only put objects into the knowledge-base bucket. Blank creates none. Requires KnowledgeBaseBucketName.
+    Default: ""
+    AllowedPattern: "^$|^refs/(heads|tags)/[A-Za-z0-9][A-Za-z0-9._/-]*$"
+
+  PromptSecretPrefix:
+    Type: String
+    Description: >-
+      Optional. Secrets Manager prefix for bring-your-own prompts. When set, the role may read
+      `<prefix>/*` in this region and nothing else in Secrets Manager.
+    Default: ""
+    AllowedPattern: "^$|^[A-Za-z0-9][A-Za-z0-9/_+=.@-]{0,126}$"
+
+Rules:
+  KnowledgeBaseWriterNeedsBucket:
+    RuleCondition: !Not [!Equals [!Ref KnowledgeBaseWriterRef, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref KnowledgeBaseBucketName, ""]]
+        AssertDescription: KnowledgeBaseWriterRef needs KnowledgeBaseBucketName.
+  GuardrailInBedrockRegion:
+    # The guardrail is created in the stack's region and Converse runs in BedrockRegion; a mismatch fails at runtime.
+    RuleCondition: !Equals [!Ref ProvisionGuardrail, "true"]
+    Assertions:
+      - Assert: !Equals [!Ref "AWS::Region", !Ref BedrockRegion]
+        AssertDescription: Deploy the stack in BedrockRegion, or set ProvisionGuardrail to false and create the guardrail there yourself.
+
 Conditions:
   CreateOidcProvider: !Equals [!Ref ExistingOidcProviderArn, ""]
   CreateBudget: !And
     - !Not [!Equals [!Ref MonthlyBudgetLimit, 0]]
     - !Not [!Equals [!Ref BudgetEmailAddress, ""]]
   CreateGuardrail: !Equals [!Ref ProvisionGuardrail, "true"]
+  CreateKbBucket: !Not [!Equals [!Ref KnowledgeBaseBucketName, ""]]
+  KbWriterEnabled: !Not [!Equals [!Ref KnowledgeBaseWriterRef, ""]]
+  HasPromptSecrets: !Not [!Equals [!Ref PromptSecretPrefix, ""]]
   # Behavioral alarms reuse BudgetEmailAddress as the notification target, so
   # they light up whenever an operator supplies an email (no extra knob).
   CreateAlarms: !Not [!Equals [!Ref BudgetEmailAddress, ""]]
@@ -294,7 +342,8 @@ Resources:
     # Pin a numbered version so the role's permission policy can reference
     # a stable resource. DRAFT versions can be tested in the Console; this
     # template publishes version 1 immediately so first-deploy adopters get
-    # an enforceable guardrail without a manual step.
+    # an enforceable guardrail without a manual step. A later stack update that edits the
+    # guardrail does not publish a new version: create one and update GUARDRAIL_VERSION.
     Type: AWS::Bedrock::GuardrailVersion
     Condition: CreateGuardrail
     Properties:
@@ -305,15 +354,11 @@ Resources:
   ShadowBotRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: shadow-bot-ci
+      RoleName: !Sub "shadow-bot-ci-${GitHubOrg}"
       Description: >-
         Assumed by sudsali/shadow's reusable workflow via OIDC. Scoped to
         the configured GitHubOrg/GitHubRepo via `sub` and pinned to
         Shadow's workflow file via `job_workflow_ref`.
-      # 2h ceiling. Most reviews finish in &lt;10min; bump above the IAM 1h
-      # default so a long agent loop (large diff + max tool calls) can
-      # finish without ExpiredToken mid-Bedrock-call.
-      MaxSessionDuration: 7200
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -357,7 +402,9 @@ Resources:
               - !If
                 - CreateGuardrail
                 - Effect: Allow
-                  Action: bedrock:ApplyGuardrail
+                  Action:
+                    - bedrock:ApplyGuardrail
+                    - bedrock:GetGuardrail  # `shadow doctor` checks the guardrail with this
                   Resource: !GetAtt ShadowGuardrail.GuardrailArn
                 - !Ref AWS::NoValue
         - PolicyName: CloudWatchMetrics
@@ -374,9 +421,158 @@ Resources:
                 Condition:
                   StringEquals:
                     "cloudwatch:namespace": Shadow
+        - !If
+          - CreateKbBucket
+          - PolicyName: KnowledgeBase
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub "arn:aws:s3:::${KnowledgeBaseBucketName}/*"
+                - Effect: Allow
+                  Action: s3:ListBucket
+                  Resource: !Sub "arn:aws:s3:::${KnowledgeBaseBucketName}"
+          - !Ref AWS::NoValue
+        - !If
+          - HasPromptSecrets
+          - PolicyName: PromptSecrets
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${PromptSecretPrefix}/*"
+          - !Ref AWS::NoValue
       Tags:
         - { Key: ManagedBy, Value: shadow-iam-stack }
         - { Key: Component, Value: shadow-bot }
+
+  ShadowKbLogBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateKbBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${KnowledgeBaseBucketName}-logs"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  ShadowKbLogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateKbBucket
+    Properties:
+      Bucket: !Ref ShadowKbLogBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: S3ServerAccessLogs
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "arn:aws:s3:::${KnowledgeBaseBucketName}-logs/*"
+            Condition:
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+              ArnLike:
+                "aws:SourceArn": !Sub "arn:aws:s3:::${KnowledgeBaseBucketName}"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${KnowledgeBaseBucketName}-logs"
+              - !Sub "arn:aws:s3:::${KnowledgeBaseBucketName}-logs/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  ShadowKbBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateKbBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    DependsOn: ShadowKbLogBucketPolicy
+    Properties:
+      BucketName: !Ref KnowledgeBaseBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LoggingConfiguration:
+        DestinationBucketName: !Ref ShadowKbLogBucket
+        LogFilePrefix: kb/
+
+  ShadowKbBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateKbBucket
+    Properties:
+      Bucket: !Ref ShadowKbBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${KnowledgeBaseBucketName}"
+              - !Sub "arn:aws:s3:::${KnowledgeBaseBucketName}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  ShadowKbWriterRole:
+    # Only the repository's own update-kb workflow can assume this role, and it can only put objects into the knowledge-base
+    # bucket, so that workflow never gets Bedrock or Secrets Manager through the bot role.
+    Type: AWS::IAM::Role
+    Condition: KbWriterEnabled
+    Properties:
+      RoleName: !Sub "shadow-kb-writer-${GitHubOrg}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateOidcProvider
+                - !Ref GitHubOidcProvider
+                - !Ref ExistingOidcProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+              StringLike:
+                "token.actions.githubusercontent.com:sub":
+                  !Sub "repo:${GitHubOrg}/${GitHubRepo}:*"
+                "token.actions.githubusercontent.com:job_workflow_ref":
+                  !Sub "${GitHubOrg}/${GitHubRepo}/.github/workflows/update-kb.yml@${KnowledgeBaseWriterRef}"
+      Policies:
+        - PolicyName: KnowledgeBaseWrite
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "arn:aws:s3:::${KnowledgeBaseBucketName}/*"
+      Tags:
+        - { Key: ManagedBy, Value: shadow-iam-stack }
+        - { Key: Component, Value: shadow-kb-writer }
 
   ShadowMetricsRole:
     # Assumed by the adopter's auto-approve.yml emit job. Least-privilege: only
@@ -385,7 +581,7 @@ Resources:
     # auto-approve.yml so no other workflow can assume it.
     Type: AWS::IAM::Role
     Properties:
-      RoleName: shadow-bot-metrics
+      RoleName: !Sub "shadow-bot-metrics-${GitHubOrg}"
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -612,6 +808,19 @@ Outputs:
       Bedrock Guardrail version. Set this as the `GUARDRAIL_VERSION`
       repository secret. Numbered version is published immediately.
     Value: !GetAtt ShadowGuardrailVersion.Version
+
+  KnowledgeBaseBucket:
+    Condition: CreateKbBucket
+    Description: >-
+      Knowledge-base bucket. Set it as the `KB_S3_BUCKET` repository secret.
+    Value: !Ref ShadowKbBucket
+
+  KnowledgeBaseWriterRoleArn:
+    Condition: KbWriterEnabled
+    Description: >-
+      Role for your `update-kb.yml` workflow: it can only put objects into the knowledge-base bucket. Store it as its own
+      repository secret (for example `KB_WRITER_ROLE_ARN`) and use it in `update-kb.yml` instead of `AWS_ROLE_ARN`.
+    Value: !GetAtt ShadowKbWriterRole.Arn
 
   AlarmTopicArn:
     Condition: CreateAlarms

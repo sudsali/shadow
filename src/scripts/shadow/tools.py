@@ -1,23 +1,20 @@
-"""
-Tools for the agentic PR review pipeline.
+"""Repo-reading tools for the PR review agent.
 
-Each tool is a pure function that takes structured args and returns a string
-the model reads as text. Tools never raise — they return error messages as
-text so the model can self-correct and continue investigating.
-
-Path safety: every tool that accepts a path normalizes via realpath and
-rejects anything outside the repo root.
+Tools return errors as text so the model can self-correct; path args are realpath-checked
+against the repo root.
 """
+import contextlib
 import itertools
 import logging
 import os
 import re
+import signal
+import threading
 import time
 
 logger = logging.getLogger("shadow")
 
-# Per-tool output caps. These bound a single tool call's response size; the
-# loop separately bounds total tool output across the agent run.
+# Per-call caps; the loop separately bounds total tool output.
 _MAX_RESULT_CHARS = 50_000
 _MAX_FILE_LINES_PER_CALL = 200
 _MAX_GREP_RESULTS = 50
@@ -26,33 +23,26 @@ _MAX_FILES_LINE_SNIPPETS = 10
 _MAX_LINES_PER_FILE = 5
 _MAX_SNIPPET_CHARS = 200
 
-# read_file cap. Loading files larger than this into memory risks an OOM
-# kill on the GHA runner; the model can grep_codebase to find specific
-# lines or request narrow ranges instead.
+# Larger files risk an OOM kill on the GHA runner.
 _MAX_READ_FILE_BYTES = 5 * 1024 * 1024  # 5MB
 
-# How often (in files visited) walk-based tools re-check the wall-clock
-# deadline. Per-iteration check would dominate for small repos; once per
-# 100 files keeps the overhead unmeasurable on big trees.
+# Files visited between deadline checks; checking every file costs more than the walk on small repos.
 _DEADLINE_CHECK_INTERVAL = 100
 
 
 def _deadline_exceeded(deadline):
-    """True iff a deadline (monotonic seconds) has been provided AND passed."""
+    """True iff a monotonic deadline was given and has passed."""
     return deadline is not None and time.monotonic() > deadline
 
 
 def _deadline_error(tool_name):
-    """Standard deadline-exceeded error returned to the model. Same wording
-    in every tool so a future agent-loop change can grep for it."""
+    """Deadline-exceeded error text, identical across tools."""
     return (
         f"ERROR: tool '{tool_name}' execution exceeded remaining wall-clock budget; "
         "concluding investigation with partial results"
     )
 
-# Default per-tool call budgets, co-located with TOOL_SPECS so a tool rename
-# requires updating both in one place. Tools omitted from this dict have no
-# per-tool cap and are bounded only by AgentCaps.max_tool_calls.
+# Keep keys in sync with TOOL_SPECS names; an omitted tool is bounded only by AgentCaps.max_tool_calls.
 DEFAULT_PER_TOOL_CALL_CAPS = {
     "grep_codebase": 50,
     "read_file": 30,
@@ -61,8 +51,6 @@ DEFAULT_PER_TOOL_CALL_CAPS = {
     "find_tests_for": 10,
 }
 
-# JSON Schema definitions for Bedrock toolConfig. These describe each tool
-# in the format Bedrock Converse expects.
 TOOL_SPECS = [
     {
         "toolSpec": {
@@ -101,9 +89,10 @@ TOOL_SPECS = [
         "toolSpec": {
             "name": "read_file",
             "description": (
-                "Read a file (or a slice of it) from the repository at the PR head "
-                "SHA. Returns content with line numbers prefixed. Max 200 lines per "
-                "call — request a specific range for large files. Files larger "
+                "Read a file (or a slice of it) from the BASE branch checkout, not "
+                "the PR head: files and lines the PR adds or moves are missing or "
+                "shifted here, so use the diff as the source for PR code. Returns "
+                "content with line numbers prefixed. Max 200 lines per call — request a specific range for large files. Files larger "
                 "than 5 MB are rejected; use grep_codebase to find lines and "
                 "request a narrower range."
             ),
@@ -211,10 +200,7 @@ def _truncate(text):
 
 
 def _safe_repo_path(repo_root, rel_path):
-    """Resolve rel_path against repo_root and reject paths outside.
-
-    Returns (absolute_path, error_message). On error, absolute_path is None.
-    """
+    """Return (realpath, "") for a path inside repo_root, else (None, error_message)."""
     if not rel_path or not isinstance(rel_path, str):
         return None, "ERROR: path must be a non-empty string"
     if "\x00" in rel_path:
@@ -223,27 +209,21 @@ def _safe_repo_path(repo_root, rel_path):
         return None, f"ERROR: path '{rel_path}' must be repo-relative without '..' segments"
     real_root = os.path.realpath(repo_root)
     candidate = os.path.realpath(os.path.join(real_root, rel_path))
-    if not (candidate == real_root or candidate.startswith(real_root + os.sep)):
+    if not _is_inside(real_root, candidate):
         return None, f"ERROR: path '{rel_path}' resolves outside repo root"
     return candidate, ""
 
 
 def _infer_test_dir(repo_root, src_dir, configured_test_dir=""):
-    """Resolve the test directory for find_tests_for.
+    """Return the in-repo test dir realpath, or None.
 
-    Precedence:
-      1. configured_test_dir (from .shadow.yml or env) — explicit win
-      2. Maven/Gradle convention: src/main → src/test
-      3. Python convention: src → tests, or top-level tests/
-      4. None (caller falls back to grep-only mode)
+    Tries configured_test_dir, then src_dir with src/main -> src/test, then src/test, tests, test.
     """
     real_root = os.path.realpath(repo_root)
 
     def _try(rel):
         candidate = os.path.realpath(os.path.join(repo_root, rel))
-        if os.path.isdir(candidate) and (
-            candidate == real_root or candidate.startswith(real_root + os.sep)
-        ):
+        if os.path.isdir(candidate) and _is_inside(real_root, candidate):
             return candidate
         return None
 
@@ -264,28 +244,84 @@ def _infer_test_dir(repo_root, src_dir, configured_test_dir=""):
     return None
 
 
-_REDOS_PATTERN = re.compile(r"\([^)]*[+*][^)]*\)[+*]")
+# Any repeated group, e.g. (a+)+ or (a|aa)*, can backtrack exponentially. grep patterns rarely need one.
+_REDOS_PATTERN = re.compile(r"\)[*+{]")
+# Backstop for polynomial patterns like a*a*a*b when the timer below cannot be armed (off the main thread).
+_MAX_GREP_LINE_CHARS = 1000
+# Per-file and per-call regex time; a few stars like .*.*.*.*Z already take seconds on one short line.
+_GREP_FILE_SECONDS = 1.0
+_GREP_CALL_SECONDS = 30.0
+
+
+class _RegexTimeout(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def _regex_time_limit(seconds):
+    """Raise _RegexTimeout after `seconds`; sre polls for signals mid-match, but only the main thread gets them."""
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "setitimer"):
+        yield
+        return
+
+    def _raise(signum, frame):
+        raise _RegexTimeout()
+
+    previous = signal.signal(signal.SIGALRM, _raise)
+    started = time.monotonic()
+    old_delay, old_interval = signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if old_delay:
+            signal.setitimer(signal.ITIMER_REAL,
+                             max(old_delay - (time.monotonic() - started), 0.001), old_interval)
+
+
+def _unreadable(path):
+    """True for files read_file would reject, binary files (an empty file_ext makes every file a candidate), or any that cannot be opened."""
+    try:
+        if os.path.getsize(path) > _MAX_READ_FILE_BYTES:
+            return True
+        with open(path, "rb") as f:
+            return b"\x00" in f.read(1024)
+    except OSError:
+        return True
+
+
+def _file_matches(regex, path, rel, limit, budget):
+    """Return up to `limit` matches from one file, charging elapsed time to budget[0]."""
+    if budget[0] <= 0:
+        raise _RegexTimeout()
+    out = []
+    started = time.monotonic()
+    try:
+        with _regex_time_limit(min(_GREP_FILE_SECONDS, budget[0])):
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                for lineno, line in enumerate(f, 1):
+                    if len(line) <= _MAX_GREP_LINE_CHARS and regex.search(line):
+                        out.append(f"{rel}:{lineno}:{line.rstrip()}")
+                        if len(out) >= limit:
+                            break
+    finally:
+        budget[0] -= time.monotonic() - started
+    return out
 
 
 def grep_codebase(pattern, path_glob, repo_root, src_dir, default_ext, deadline=None):
-    """Search for a regex across the codebase. Returns 'path:line:text' lines.
+    """Return matching 'path:line:text' lines (path_glob shapes: see _resolve_grep_scope).
 
-    See _resolve_grep_scope for the path_glob shapes accepted.
-
-    Pattern is model-supplied; nested-quantifier shapes like (a+)+ are
-    rejected up-front to keep one bad call from burning the wall-clock
-    budget for the whole pipeline.
-
-    `deadline` (optional): monotonic-seconds at which to abort. Walk-based
-    tools check this every _DEADLINE_CHECK_INTERVAL files; on timeout,
-    return a structured error rather than blocking on a giant repo.
+    Rejects repeated groups like (a+)+, skips very long lines and times out slow patterns (ReDoS);
+    a deadline hit returns partial matches.
     """
     if not pattern or not isinstance(pattern, str):
         return "ERROR: pattern must be a non-empty string"
     if len(pattern) > 1000:
         return "ERROR: pattern too long (>1000 chars)"
     if _REDOS_PATTERN.search(pattern):
-        return "ERROR: nested-quantifier patterns rejected (potential ReDoS)"
+        return "ERROR: repeated groups like (...)+ are not supported (ReDoS risk)"
     try:
         regex = re.compile(pattern)
     except re.error as e:
@@ -298,13 +334,19 @@ def grep_codebase(pattern, path_glob, repo_root, src_dir, default_ext, deadline=
         return err
 
     deadline_hit = [False]
-    if single_file:
-        matches = list(_iter_matches_in_file(regex, single_file, repo_root, _MAX_GREP_RESULTS))
-    else:
-        matches = list(_iter_matches(
-            regex, search_root, repo_root, ext, _MAX_GREP_RESULTS,
-            deadline=deadline, deadline_hit=deadline_hit,
-        ))
+    try:
+        if single_file:
+            matches = list(_iter_matches_in_file(regex, single_file, repo_root, _MAX_GREP_RESULTS))
+        else:
+            matches = list(_iter_matches(
+                regex, search_root, repo_root, ext, _MAX_GREP_RESULTS,
+                deadline=deadline, deadline_hit=deadline_hit,
+            ))
+    except _RegexTimeout:
+        return (
+            f"ERROR: pattern too slow (over {_GREP_FILE_SECONDS:g}s on one file or {_GREP_CALL_SECONDS:g}s "
+            "in total); use a simpler pattern without stacked wildcards, or a narrower path_glob"
+        )
     if deadline_hit[0] and not matches:
         return _deadline_error("grep_codebase")
     if not matches:
@@ -317,24 +359,16 @@ def grep_codebase(pattern, path_glob, repo_root, src_dir, default_ext, deadline=
 
 
 def _resolve_grep_scope(path_glob, repo_root, src_dir, default_ext):
-    """Resolve path_glob → (search_root, ext, scope_label, single_file, error).
+    """Return (search_root, ext, scope_label, single_file, error) for path_glob.
 
-    Accepted path_glob shapes:
-      empty   → walk src_dir for default_ext.
-      ".X"    → walk src_dir for that extension.
-      path    → repo-relative file or directory; must resolve inside src_dir.
-
-    Path values that resolve outside src_dir are rejected so a path scope
-    can only narrow the default search, not broaden it.
+    path_glob is empty, an extension like ".py", or a file/dir path that must resolve inside src_dir.
     """
     real_root = os.path.realpath(repo_root)
     default_root = os.path.realpath(os.path.join(repo_root, src_dir))
     if not os.path.isdir(default_root):
         return None, None, None, None, f"ERROR: search root '{src_dir}' does not exist in repo"
-    # Guard against operator misconfig where src_dir resolves outside the
-    # repo (e.g., a symlinked checkout). Silent-empty would mislead the
-    # model into "no callers" conclusions.
-    if not (default_root == real_root or default_root.startswith(real_root + os.sep)):
+    # A src_dir outside the repo (symlinked checkout) must error, not silently return no matches.
+    if not _is_inside(real_root, default_root):
         return None, None, None, None, (
             f"ERROR: configured source dir '{src_dir}' resolves outside the repo root"
         )
@@ -342,25 +376,20 @@ def _resolve_grep_scope(path_glob, repo_root, src_dir, default_ext):
     if not path_glob or not isinstance(path_glob, str):
         return default_root, default_ext, f"{src_dir}/**/*{default_ext}", None, ""
 
-    # Extension filter: configured default (handles multi-dot like '.d.ts')
-    # or '.' + alphanumerics. Tighter than startswith('.') so '../...'
-    # falls through to path resolution and gets safety-checked.
+    # Not startswith('.'): '../x' must fall through to the path safety check.
     if path_glob == default_ext or re.fullmatch(r"\.[A-Za-z0-9]+", path_glob):
         return default_root, path_glob, f"{src_dir}/**/*{path_glob}", None, ""
 
     abs_path, err = _safe_repo_path(repo_root, path_glob)
     if err:
         return None, None, None, None, err
-    # Inside src_dir, not just inside repo_root: 'src' would otherwise
-    # broaden scope to include tests/.
-    if not (abs_path == default_root or abs_path.startswith(default_root + os.sep)):
+    # Inside src_dir, not just repo_root, so a path can only narrow the scope.
+    if not _is_inside(default_root, abs_path):
         return None, None, None, None, (
             f"ERROR: path_glob '{path_glob}' must be inside the source directory "
             f"'{src_dir}' (got a path outside it)"
         )
-    # Use the realpath-relative form for both file and dir scope labels so
-    # the header agrees with the match rows when the model passed an
-    # in-repo symlink as path_glob.
+    # Realpath-relative label so the header matches the rows when path_glob is a symlink.
     rel_label = os.path.relpath(abs_path, real_root)
     if os.path.isfile(abs_path):
         return None, default_ext, rel_label, abs_path, ""
@@ -372,9 +401,15 @@ def _resolve_grep_scope(path_glob, repo_root, src_dir, default_ext):
     )
 
 
+def _walk(root):
+    """os.walk without .git: object files are noise to the model and can hold secrets."""
+    for dirpath, dirnames, files in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        yield dirpath, files
+
+
 def _is_inside(real_root, candidate_full_path):
-    """True iff candidate's realpath is at or under real_root. Used to skip
-    planted symlinks that would otherwise leak external file contents."""
+    """True iff candidate's realpath is at or under real_root; blocks planted symlinks leaking outside files."""
     try:
         real_candidate = os.path.realpath(candidate_full_path)
     except OSError:
@@ -384,23 +419,19 @@ def _is_inside(real_root, candidate_full_path):
 
 def _iter_matches(regex, search_root, repo_root, ext, limit,
                   deadline=None, deadline_hit=None):
-    """Yield up to `limit` regex matches as 'path:line:text' strings.
-    Symlinks pointing outside repo_root are skipped; in-repo symlinks
-    are deduped by realpath so each physical file is grepped once.
-
-    deadline / deadline_hit: optional monotonic-seconds budget; on timeout
-    the iterator stops and `deadline_hit[0]` is set to True so the caller
-    can distinguish "no matches" from "ran out of time scanning"."""
+    """Yield up to `limit` 'path:line:text' matches, each physical file once, skipping out-of-repo symlinks.
+    On deadline it stops and sets deadline_hit[0], so callers can tell timeout from no matches."""
     real_root = os.path.realpath(repo_root)
     seen = set()
     count = 0
     files_visited = 0
-    for dirpath, _, files in os.walk(search_root):
+    budget = [_GREP_CALL_SECONDS]
+    for dirpath, files in _walk(search_root):
         for fn in files:
             if not fn.endswith(ext):
                 continue
             full = os.path.join(dirpath, fn)
-            if not _is_inside(real_root, full):
+            if not _is_inside(real_root, full) or _unreadable(full):
                 continue
             real_full = os.path.realpath(full)
             if real_full in seen:
@@ -416,51 +447,32 @@ def _iter_matches(regex, search_root, repo_root, ext, limit,
                     deadline_hit[0] = True
                 return
             try:
-                with open(full, encoding="utf-8", errors="ignore") as f:
-                    rel = os.path.relpath(full, real_root)
-                    for lineno, line in enumerate(f, 1):
-                        if regex.search(line):
-                            yield f"{rel}:{lineno}:{line.rstrip()}"
-                            count += 1
-                            if count >= limit:
-                                return
+                found = _file_matches(regex, full, os.path.relpath(full, real_root), limit - count, budget)
             except OSError:
                 continue
+            yield from found
+            count += len(found)
+            if count >= limit:
+                return
 
 
 def _iter_matches_in_file(regex, abs_path, repo_root, limit):
-    """Yield matches from a single file. abs_path is expected to be
-    realpath-validated by the caller; the _is_inside re-check below is
-    defense-in-depth in case a future caller skips that step."""
+    """Yield up to `limit` matches from one file; re-checks _is_inside in case a caller skipped validation."""
     real_root = os.path.realpath(repo_root)
     if not _is_inside(real_root, abs_path):
         return
-    rel = os.path.relpath(abs_path, real_root)
-    count = 0
     try:
-        with open(abs_path, encoding="utf-8", errors="ignore") as f:
-            for lineno, line in enumerate(f, 1):
-                if regex.search(line):
-                    yield f"{rel}:{lineno}:{line.rstrip()}"
-                    count += 1
-                    if count >= limit:
-                        return
+        yield from _file_matches(regex, abs_path, os.path.relpath(abs_path, real_root), limit,
+                                 [_GREP_FILE_SECONDS])
     except OSError:
         return
 
 
 def read_file(path, start_line, end_line, repo_root):
-    """Read a file slice from the repo with line numbers.
+    """Return a line-numbered slice of at most _MAX_FILE_LINES_PER_CALL lines.
 
-    end_line semantics:
-      None or omitted: read up to start_line + MAX_FILE_LINES_PER_CALL - 1
-      -1: read to end of file (still capped at MAX_FILE_LINES_PER_CALL)
-      any other negative or non-int: same as None (use default range)
-      positive int: read up to that line (capped at total)
-
-    Files larger than _MAX_READ_FILE_BYTES are rejected up-front to avoid
-    OOM-killing the runner; loading 100MB into Python list-of-lines costs
-    >1GB of RSS. Model is told to use grep_codebase or narrow ranges.
+    end_line -1 reads to EOF; None, 0 or other invalid values read the default range. Files over
+    _MAX_READ_FILE_BYTES are rejected.
     """
     abs_path, err = _safe_repo_path(repo_root, path)
     if err:
@@ -476,25 +488,19 @@ def read_file(path, start_line, end_line, repo_root):
             f"ERROR: file '{path}' is {size} bytes, exceeds {_MAX_READ_FILE_BYTES}-byte cap; "
             "use grep_codebase to find relevant lines or request a narrower range"
         )
-    # `bool` is an int subclass; True would slip through `isinstance(_, int)`
-    # and end up requesting line 1. Reject explicitly so a model emitting
-    # `start_line: true` falls back to the default line range.
+    # bool is an int subclass, so `start_line: true` would otherwise pass as 1.
     def _is_real_int(v):
         return isinstance(v, int) and not isinstance(v, bool)
     start = start_line if _is_real_int(start_line) and start_line >= 1 else 1
-    # end_line is sentinel-typed (-1 = end of file). Translate to a
-    # request count we can clamp before the read.
     if _is_real_int(end_line) and end_line == -1:
         end_request = None  # read until EOF (capped at MAX below)
     elif _is_real_int(end_line) and end_line >= 1:
+        if end_line < start:
+            return f"ERROR: end_line {end_line} is before start_line {start}"
         end_request = end_line
     else:
         end_request = start + _MAX_FILE_LINES_PER_CALL - 1
-    # Stream-slice with islice so we don't materialize lines below
-    # start_line. Two-pass approach: first count total lines (cheap), then
-    # read the slice. itertools.islice avoids the f.readlines() blow-up
-    # the 5MB cap above already prevents but the slicing keeps memory
-    # proportional to the requested range, not the file size.
+    # Two streaming passes (count, then islice) keep memory proportional to the slice.
     try:
         with open(abs_path, encoding="utf-8", errors="ignore") as f:
             total = sum(1 for _ in f)
@@ -549,9 +555,7 @@ def list_dir(path, repo_root):
 def find_callers(symbol, repo_root, src_dir, default_ext, deadline=None):
     """Find files referencing a symbol, ranked by count, with line snippets.
 
-    `deadline` (optional): monotonic-seconds budget. Walk-based search
-    checks every _DEADLINE_CHECK_INTERVAL files; on timeout, returns the
-    partial results gathered so far with a notice in the header so the
+    On timeout, returns the partial results gathered so far with a notice in the header so the
     model can keep investigating with what we have.
     """
     if not symbol or not isinstance(symbol, str):
@@ -560,8 +564,7 @@ def find_callers(symbol, repo_root, src_dir, default_ext, deadline=None):
         return f"ERROR: symbol '{symbol}' is not a valid identifier"
     pattern = re.compile(rf"\b{re.escape(symbol)}\b")
     real_root = os.path.realpath(repo_root)
-    # Walk under the canonical search_root so emitted paths share real_root's
-    # prefix; relpath then produces clean repo-relative output.
+    # Walk the realpath so relpath against real_root yields clean repo-relative paths.
     search_root = os.path.realpath(os.path.join(repo_root, src_dir))
     if not os.path.isdir(search_root):
         return f"ERROR: search root '{src_dir}' does not exist in repo"
@@ -571,14 +574,14 @@ def find_callers(symbol, repo_root, src_dir, default_ext, deadline=None):
     seen = set()
     files_visited = 0
     deadline_hit = False
-    for dirpath, _, files in os.walk(search_root):
+    for dirpath, files in _walk(search_root):
         if deadline_hit:
             break
         for fn in files:
             if not fn.endswith(default_ext):
                 continue
             full = os.path.join(dirpath, fn)
-            if not _is_inside(real_root, full):
+            if not _is_inside(real_root, full) or _unreadable(full):
                 continue
             real_full = os.path.realpath(full)
             if real_full in seen:
@@ -595,17 +598,20 @@ def find_callers(symbol, repo_root, src_dir, default_ext, deadline=None):
             try:
                 with open(full, encoding="utf-8", errors="ignore") as f:
                     matches = []
+                    matched_lines = 0
                     occurrences = 0
                     for lineno, line in enumerate(f, 1):
                         line_count = len(pattern.findall(line))
                         if line_count:
-                            matches.append((lineno, line.rstrip()))
+                            matched_lines += 1
                             occurrences += line_count
+                            if len(matches) < _MAX_LINES_PER_FILE:
+                                matches.append((lineno, line.rstrip()))
             except OSError:
                 continue
             if matches:
                 rel = os.path.relpath(full, real_root)
-                file_hits[rel] = (occurrences, matches)
+                file_hits[rel] = (occurrences, matches, matched_lines)
     if not file_hits:
         if deadline_hit:
             return _deadline_error("find_callers")
@@ -613,17 +619,18 @@ def find_callers(symbol, repo_root, src_dir, default_ext, deadline=None):
     ranked = sorted(file_hits.items(), key=lambda kv: -kv[1][0])
     total = len(ranked)
     shown_total = min(_MAX_FILES_FOR_CALLERS, total)
-    out = [f"Files referencing '{symbol}' ({shown_total} of {total} by count):"]
-    for rel, (occ, matches) in ranked[:_MAX_FILES_LINE_SNIPPETS]:
+    header = f"Files referencing '{symbol}' ({shown_total} of {total} by count)"
+    out = [header + (" (deadline-truncated):" if deadline_hit else ":")]
+    for rel, (occ, matches, matched_lines) in ranked[:_MAX_FILES_LINE_SNIPPETS]:
         out.append(f"  {rel} ({occ} reference{'s' if occ != 1 else ''})")
-        for lineno, text in matches[:_MAX_LINES_PER_FILE]:
+        for lineno, text in matches:
             out.append(f"    line {lineno}: {text.strip()[:_MAX_SNIPPET_CHARS]}")
-        if len(matches) > _MAX_LINES_PER_FILE:
-            out.append(f"    ... [{len(matches) - _MAX_LINES_PER_FILE} more lines in this file]")
+        if matched_lines > _MAX_LINES_PER_FILE:
+            out.append(f"    ... [{matched_lines - _MAX_LINES_PER_FILE} more lines in this file]")
     names_only = ranked[_MAX_FILES_LINE_SNIPPETS:_MAX_FILES_FOR_CALLERS]
     if names_only:
         out.append(f"  (additional {len(names_only)} files with fewer references, names only:)")
-        for rel, (occ, _) in names_only:
+        for rel, (occ, _, _) in names_only:
             out.append(f"    {rel} ({occ} reference{'s' if occ != 1 else ''})")
     if total > _MAX_FILES_FOR_CALLERS:
         out.append(f"  ... [{total - _MAX_FILES_FOR_CALLERS} more files truncated]")
@@ -631,15 +638,8 @@ def find_callers(symbol, repo_root, src_dir, default_ext, deadline=None):
 
 
 def find_tests_for(target, repo_root, src_dir, default_ext, test_dir_override="", deadline=None):
-    """Find test files for a source file or symbol.
-
-    First looks for naming-convention matches (X.<ext> → XTest.<ext> /
-    XSpec.<ext> / X_test.<ext> / test_X.<ext>) under the test directory
-    derived from src_dir or test_dir_override, then grep-matches the symbol
-    name in remaining test files. Returns up to 20 candidates.
-
-    `deadline` (optional): monotonic-seconds budget for the walk. Stops
-    early on timeout with whatever was found so far.
+    """Return up to 20 test files for a path or symbol: convention names (XTest, XSpec, X_test, test_X)
+    first, then files mentioning the name. A deadline hit returns what was found so far.
     """
     if not target or not isinstance(target, str):
         return "ERROR: target must be a non-empty string"
@@ -663,15 +663,13 @@ def find_tests_for(target, repo_root, src_dir, default_ext, test_dir_override=""
         f"{name}{suffix}{default_ext}" for suffix in ("Test", "Spec", "_test")
     } | {f"test_{name}{default_ext}"}
     grep_pattern = re.compile(rf"\b{re.escape(name)}\b")
-    # real_full → (is_convention, rel). A convention-named hit overwrites a
-    # prior grep-match for the same physical file so symlink ordering in
-    # os.walk doesn't cause the non-conventional path to win.
+    # real_full -> (is_convention, rel); a convention hit replaces a grep hit so symlink order can't win.
     by_real = {}
     limit = 20
     files_visited = 0
     deadline_hit = False
 
-    for dirpath, _, files in os.walk(test_root):
+    for dirpath, files in _walk(test_root):
         if deadline_hit:
             break
         for fn in files:
@@ -686,10 +684,8 @@ def find_tests_for(target, repo_root, src_dir, default_ext, test_dir_override=""
                 # Already accepted as convention; nothing better to find.
                 continue
             is_convention = fn in convention_names
-            # Stop accepting new entries past the limit, but still allow
-            # upgrades (grep-match → convention-match) on entries already
-            # tracked so symlink-ordering doesn't trap a worse path.
-            if existing is None and len(by_real) >= limit:
+            # Past the limit, only convention names (new or upgrading a grep hit) can still displace grep hits.
+            if existing is None and len(by_real) >= limit and not is_convention:
                 continue
             files_visited += 1
             if (
@@ -702,16 +698,14 @@ def find_tests_for(target, repo_root, src_dir, default_ext, test_dir_override=""
             rel = os.path.relpath(full, real_root)
             if is_convention:
                 by_real[real_full] = (True, rel)
-            elif existing is None:
+            elif existing is None and not _unreadable(full):
                 try:
                     with open(full, encoding="utf-8", errors="ignore") as f:
-                        if grep_pattern.search(f.read()):
+                        if any(grep_pattern.search(line) for line in f):
                             by_real[real_full] = (False, rel)
                 except OSError:
                     continue
-        # Early exit when we have enough convention-named entries; no
-        # future visit can upgrade those. Skip when only grep matches
-        # exist since a later convention name could still upgrade.
+        # Stop only when every entry is a convention hit; grep hits could still upgrade.
         if (len(by_real) >= limit
                 and all(is_conv for is_conv, _ in by_real.values())):
             break
@@ -720,22 +714,15 @@ def find_tests_for(target, repo_root, src_dir, default_ext, test_dir_override=""
         if deadline_hit:
             return _deadline_error("find_tests_for")
         return f"No tests found for '{target}' under {os.path.relpath(test_root, real_root)}"
-    # Convention names first, then grep matches; walk order preserved
-    # within each group via dict insertion order.
     convention_hits = [rel for is_conv, rel in by_real.values() if is_conv]
     grep_hits = [rel for is_conv, rel in by_real.values() if not is_conv]
-    out = [f"Tests for '{target}':"] + [f"  {rel}" for rel in convention_hits + grep_hits]
+    out = [f"Tests for '{target}':"] + [f"  {rel}" for rel in (convention_hits + grep_hits)[:limit]]
     return _truncate("\n".join(out))
 
 
 class ToolRunner:
-    """Dispatches tool calls to the right implementation. Stateless across calls.
-
-    `pipeline_deadline` (optional, monotonic-seconds): threaded through to
-    walk-based tools so a single grep_codebase / find_callers call on a
-    giant repo can't blow past the pipeline wall-clock budget. The
-    agent-loop sets this before each agent run.
-    """
+    """Dispatches tool calls by name. pipeline_deadline (monotonic seconds, set at construction)
+    bounds the walk-based tools."""
 
     def __init__(self, cfg, repo_root, pipeline_deadline=None):
         self._cfg = cfg

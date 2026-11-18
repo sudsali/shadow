@@ -1,7 +1,13 @@
 import logging
 import boto3
+from botocore.config import Config
+
+from .bedrock_client import error_label
 
 logger = logging.getLogger("shadow")
+
+# botocore defaults (60s timeouts, 5 attempts) let an unreachable endpoint stall the run for minutes.
+_S3_CONFIG = Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2})
 
 
 class KnowledgeBase:
@@ -14,21 +20,16 @@ class KnowledgeBase:
     def load(self):
         if self._bucket and self._key:
             try:
-                resp = boto3.client("s3").get_object(Bucket=self._bucket, Key=self._key)
+                resp = boto3.client("s3", config=_S3_CONFIG).get_object(Bucket=self._bucket, Key=self._key)
                 self._content = resp["Body"].read().decode("utf-8")
                 logger.info(f"KB loaded from S3: {len(self._content)} chars")
                 return
             except Exception as e:
-                logger.warning(f"S3 KB failed: {e}")
+                logger.warning("S3 KB failed: %s", error_label(e))
         logger.warning("No KB available")
 
-    def build_context(self, issue_text, repo_snippets=""):
-        parts = []
-        if self._content:
-            parts.append(self._content)
-        if repo_snippets:
-            parts.append(f"## Relevant Source Code\n{repo_snippets}")
-        context = "\n\n".join(parts)
+    def build_context(self, issue_text):
+        context = self._content
         if len(context) > self._max_chars:
             context = self._truncate_by_relevance(context, issue_text)
         return context
@@ -38,20 +39,17 @@ class KnowledgeBase:
         sections = content.split("\n## ")
         if len(sections) <= 1:
             return content[:self._max_chars]
-        scored = []
-        for i, s in enumerate(sections):
-            score = sum(1 for w in keywords if w in s.lower()) + max(0, 10 - i)
-            scored.append((score, s))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        result = ""
-        for _, s in scored:
-            chunk = f"\n## {s}" if result else s
-            if len(result) + len(chunk) > self._max_chars:
-                break
-            result += chunk
-        # If the highest-scored section alone exceeds max_chars, the loop
-        # breaks on the first iteration with result still "" — falling back
-        # to a head-truncation keeps the model from running blind.
+        lowered = [s.lower() for s in sections]
+        scored = sorted(((sum(1 for w in keywords if w in lowered[i]) + max(0, 10 - i), i, s)
+                         for i, s in enumerate(sections)), reverse=True)
+        picked, total = [], 0
+        for _, i, s in scored:
+            chunk = f"\n## {s}" if i else s  # only the preamble has no heading
+            if total + len(chunk) <= self._max_chars:  # a smaller later section may still fit
+                picked.append((i, chunk))
+                total += len(chunk)
+        result = "".join(chunk for _, chunk in sorted(picked)).lstrip("\n")
+        # No section fit; head-truncate rather than run the model blind.
         if not result:
             return content[:self._max_chars]
         return result

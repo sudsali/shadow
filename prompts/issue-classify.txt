@@ -17,13 +17,13 @@ Emit a single JSON object:
 
 {
   "action": "RESPOND" | "ESCALATE" | "CLOSE",
-  "labels": ["bug" | "enhancement" | "question" | "documentation" | "help-wanted"],
+  "labels": ["<label from allowed_labels>", ...],
   "read_files": ["path/to/file.py", ...],
-  "response": "<the comment body to post on the issue, if action=RESPOND or CLOSE>"
+  "response": "<the comment body to post on the issue, if action=RESPOND>"
 }
 
 - `action` is required.
-- `labels` is a (possibly empty) list of labels the project uses. Use only the values shown above. Empty list is fine.
+- `labels` is a (possibly empty) list of labels the project uses. Use only labels listed in <allowed_labels>. Empty list is fine.
 - `read_files` is a list of repo-relative paths you'd like the system to read for you and re-prompt with. Only use this when you can name the specific files (≤8) that would let you turn an ESCALATE into a confident RESPOND. Empty list otherwise.
 - `response` is the comment body. Keep it short, plain, and useful. The runtime appends an AI disclaimer; do not duplicate it.
 </output_schema>

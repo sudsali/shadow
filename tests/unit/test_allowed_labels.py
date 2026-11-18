@@ -1,14 +1,4 @@
-"""cfg.allowed_labels configurability + rate-limit label branding.
-
-The issue-triage label allowlist was hardcoded, so adopters could not apply
-repo-specific labels (e.g. python-deequ's `python`, dqdl's `java`) — the
-engine dropped them at main.py before the Labels API call. Make it read from
-.shadow.yml bot.allowed_labels (list) or BOT_ALLOWED_LABELS env (comma-sep),
-defaulting to the original set so existing deployments are unchanged.
-
-Also verifies the rate-limit escalation label tracks bot_name rather than a
-hardcoded `shadow:` literal.
-"""
+"""cfg.allowed_labels from .shadow.yml bot.allowed_labels or BOT_ALLOWED_LABELS, plus bot_name branding of the rate-limit label."""
 import importlib
 import tempfile
 from pathlib import Path
@@ -84,7 +74,6 @@ def test_env_comma_separated(monkeypatch):
         monkeypatch.setenv("SHADOW_REPO_ROOT", tmp)
         from shadow.config import Config
         cfg = Config()
-        # entries are whitespace-stripped by the label scrub
         assert cfg.allowed_labels == {"bug", "python", "java"}
 
 
@@ -97,7 +86,7 @@ def test_empty_yaml_list_falls_back_to_default(monkeypatch):
 
 
 def test_all_garbage_entries_fall_back(monkeypatch):
-    """A list of only non-string / blank entries scrubs to empty -> default."""
+    """A list of only non-string or blank entries scrubs to empty and falls back to the default."""
     _set_required_env(monkeypatch)
     with tempfile.TemporaryDirectory() as tmp:
         cfg = _cfg(monkeypatch, tmp,
@@ -106,7 +95,7 @@ def test_all_garbage_entries_fall_back(monkeypatch):
 
 
 def test_garbage_scalar_yaml_falls_back(monkeypatch):
-    """A non-list, non-string scalar (int) drops to default rather than crash."""
+    """A non-list, non-string scalar falls back to the default instead of crashing."""
     _set_required_env(monkeypatch)
     with tempfile.TemporaryDirectory() as tmp:
         cfg = _cfg(monkeypatch, tmp, "bot:\n  allowed_labels: 5\n")
@@ -114,7 +103,7 @@ def test_garbage_scalar_yaml_falls_back(monkeypatch):
 
 
 def test_mixed_valid_and_garbage_keeps_valid(monkeypatch):
-    """Valid entries survive; garbage ones drop (partial list is not all-or-nothing)."""
+    """Valid entries survive while garbage entries drop."""
     _set_required_env(monkeypatch)
     with tempfile.TemporaryDirectory() as tmp:
         cfg = _cfg(monkeypatch, tmp,
@@ -123,7 +112,7 @@ def test_mixed_valid_and_garbage_keeps_valid(monkeypatch):
 
 
 def test_scalar_yaml_string_is_split(monkeypatch):
-    """A scalar yaml string 'a,b' is treated like the comma-sep env form."""
+    """A scalar yaml string 'a,b' is split like the comma-separated env form."""
     _set_required_env(monkeypatch)
     with tempfile.TemporaryDirectory() as tmp:
         cfg = _cfg(monkeypatch, tmp, "bot:\n  allowed_labels: \"python,java\"\n")
@@ -131,24 +120,19 @@ def test_scalar_yaml_string_is_split(monkeypatch):
 
 
 def test_parse_helper_directly():
-    """Unit-level: the pure helper, independent of env loading."""
+    """The pure parse helper, independent of env loading."""
     from shadow.config import _parse_allowed_labels, _DEFAULT_ALLOWED_LABELS
     d = _DEFAULT_ALLOWED_LABELS
     assert _parse_allowed_labels(None, None, d) == set(d)
     assert _parse_allowed_labels("python,java", None, d) == {"python", "java"}
     assert _parse_allowed_labels(None, ["bug"], d) == {"bug"}
-    assert _parse_allowed_labels("  ", None, d) == set(d)      # blank env -> default
-    assert _parse_allowed_labels(None, [], d) == set(d)        # empty list -> default
-    assert _parse_allowed_labels("python", ["bug"], d) == {"python"}  # env > yaml
+    assert _parse_allowed_labels("  ", None, d) == set(d)
+    assert _parse_allowed_labels(None, [], d) == set(d)
+    assert _parse_allowed_labels("python", ["bug"], d) == {"python"}
 
 
 def test_rate_limit_label_reaches_github_branded(monkeypatch):
-    """End-to-end through act(): a rate_limited ESCALATE artifact must actually
-    apply a <bot_name>:rate-limited label to the issue. This label is NOT in
-    allowed_labels, so it must be appended AFTER the allowlist filter (like
-    escalate_label) — an earlier version wrote it into the artifact only to have
-    it silently dropped by the filter, so it never reached GitHub. Branded with
-    bot_name (deequ-bot:rate-limited), not a hardcoded shadow: literal."""
+    """A rate_limited ESCALATE applies <bot_name>:rate-limited via act(); the label is outside allowed_labels, so it must be added after the filter."""
     import json
     from unittest import mock
     _set_required_env(monkeypatch)
@@ -164,7 +148,7 @@ def test_rate_limit_label_reaches_github_branded(monkeypatch):
             "prompt_id": "n/a", "model_id": "m",
         }))
         monkeypatch.setenv("ARTIFACT_PATH", str(artifact))
-        monkeypatch.setenv("SHADOW_VERIFY_ARTIFACT", "false")  # skip HMAC in unit test
+        monkeypatch.setenv("SHADOW_VERIFY_ARTIFACT", "false")
 
         import shadow.main as m
         importlib.reload(m)
@@ -176,4 +160,4 @@ def test_rate_limit_label_reaches_github_branded(monkeypatch):
             m.act()
 
         assert "deequ-bot:rate-limited" in captured["labels"], captured
-        assert "needs-human" in captured["labels"]  # escalate_label still applied
+        assert "needs-human" in captured["labels"]

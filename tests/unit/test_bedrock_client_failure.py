@@ -1,10 +1,4 @@
-"""BedrockClient failure-attribution tests.
-
-last_failed_model() and last_failure_was_throttle() let main.py embed the
-specific model+exception in the artifact reason so operators can tell which
-agent stage broke (Investigator/Critic/Reporter) instead of an opaque
-"bedrock_unavailable".
-"""
+"""last_failed_model() and last_failure_was_throttle() name the failing model and exception, not an opaque "bedrock_unavailable"."""
 from unittest import mock
 
 import pytest
@@ -95,3 +89,19 @@ def test_throttle_then_non_throttle_clears_throttle_state(client):
     assert client.last_failure_was_throttle() is True
     client._record_failure("model-a", ValueError("plain"))
     assert client.last_failure_was_throttle() is False
+
+
+def test_tool_turn_client_is_bounded_by_time_left(monkeypatch):
+    """With less than three default timeouts left, a tool turn must not use the 3-attempt client."""
+    from shadow import bedrock_client as bc
+    made = []
+    monkeypatch.setattr(bc.boto3, "client", lambda *a, **k: made.append(k["config"]) or object())
+
+    class Cfg:
+        bedrock_model_id, bedrock_timeout, guardrail_id, guardrail_version = "m", 240, "", ""
+    client = bc.BedrockClient(Cfg())
+    default = client._client
+    assert client._client_for_timeout(None) is default and client._client_for_timeout(720) is default
+    assert client._client_for_timeout(100) is not default
+    assert (made[-1].read_timeout, made[-1].retries["max_attempts"]) == (100, 1)
+    assert client._client_for_timeout(500) is not default and made[-1].read_timeout == 240

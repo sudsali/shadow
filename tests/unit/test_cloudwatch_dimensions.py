@@ -1,10 +1,4 @@
-"""CloudWatch Reason dimension and Throttled metric.
-
-emit_metrics now accepts a `reason` kwarg that becomes a Reason dimension
-on every metric. This lets operator dashboards group SKIP/ESCALATE counts
-by cause (rate_limited, throttled, bedrock_unavailable). Throttled metric
-fires only when action=SKIP and reason contains "throttled".
-"""
+"""emit_metrics' `reason` kwarg becomes a Reason dimension; the Throttled metric fires only for action=SKIP with a "throttled" reason."""
 from datetime import datetime
 from unittest import mock
 
@@ -14,8 +8,7 @@ from shadow import cloudwatch as cw
 
 
 def test_reason_dimension_attached_when_provided(monkeypatch):
-    """reason kwarg becomes a Reason dimension on every metric so dashboards
-    can graph SKIP-by-reason and ESCALATE-by-reason."""
+    """The reason kwarg becomes a Reason dimension on every metric."""
     fake_client = mock.Mock()
     monkeypatch.setenv("GITHUB_REPOSITORY", "x/y")
     with mock.patch("boto3.client", return_value=fake_client):
@@ -35,8 +28,7 @@ def test_reason_dimension_attached_when_provided(monkeypatch):
 
 
 def test_reason_dimension_omitted_when_not_provided(monkeypatch):
-    """No reason kwarg → only Repository + Pipeline dimensions, preserving
-    backward compat with existing dashboards keyed on those two."""
+    """Without a reason kwarg there is no Reason dimension, so existing dashboards keep working."""
     fake_client = mock.Mock()
     monkeypatch.setenv("GITHUB_REPOSITORY", "x/y")
     with mock.patch("boto3.client", return_value=fake_client):
@@ -53,11 +45,10 @@ def test_reason_dimension_omitted_when_not_provided(monkeypatch):
 
 
 def test_reason_truncated_to_dimension_limit():
-    """CloudWatch dimension value limit is 256 chars; we cap at 250."""
+    """A long reason is truncated under CloudWatch's 256-char dimension value limit."""
     dims = [{"Name": "Repository", "Value": "x"}, {"Name": "Pipeline", "Value": "agentic"}]
     long_reason = "a" * 500
     dims.append({"Name": "Reason", "Value": long_reason[:250]})
-    # Ensure the truncation logic in emit_metrics produces a value < 256.
     fake_client = mock.Mock()
     with mock.patch("boto3.client", return_value=fake_client):
         cw.emit_metrics(
@@ -74,8 +65,7 @@ def test_reason_truncated_to_dimension_limit():
 
 
 def test_throttled_metric_fires_on_skip_throttled():
-    """SKIP with reason containing 'throttled' emits the dedicated Throttled
-    metric so dashboards can graph capacity-induced SKIPs separately."""
+    """SKIP with a 'throttled' reason emits the dedicated Throttled metric."""
     dims = [
         {"Name": "Repository", "Value": "org/repo"},
         {"Name": "Pipeline", "Value": "agentic"},
@@ -89,8 +79,7 @@ def test_throttled_metric_fires_on_skip_throttled():
 
 
 def test_throttled_metric_does_not_fire_on_escalate():
-    """ESCALATE shouldn't emit Throttled even with the reason set; the metric
-    is meant to track the SKIP-rerun-later flow specifically."""
+    """ESCALATE emits no Throttled metric even with the reason set; it tracks the SKIP-rerun-later flow."""
     dims = [
         {"Name": "Repository", "Value": "x"},
         {"Name": "Pipeline", "Value": "agentic"},
@@ -102,7 +91,7 @@ def test_throttled_metric_does_not_fire_on_escalate():
 
 
 def test_throttled_metric_does_not_fire_without_throttled_reason():
-    """SKIP with another reason (already_commented, etc.) skips Throttled."""
+    """SKIP with another reason emits no Throttled metric."""
     dims = [
         {"Name": "Repository", "Value": "x"},
         {"Name": "Pipeline", "Value": "agentic"},
@@ -114,8 +103,7 @@ def test_throttled_metric_does_not_fire_without_throttled_reason():
 
 
 def test_invocations_emitted_with_reason_dimension():
-    """Invocations is the per-artifact counter — must always emit, regardless
-    of action, so dashboards undercount no flow."""
+    """Invocations is the per-artifact counter and emits for every action."""
     dims = [
         {"Name": "Repository", "Value": "x"},
         {"Name": "Pipeline", "Value": "agentic"},
@@ -127,9 +115,7 @@ def test_invocations_emitted_with_reason_dimension():
 
 
 def test_emit_metrics_swallows_throttled_emission_failure(monkeypatch):
-    """Even when reason='throttled' triggers an extra Throttled metric,
-    a put_metric_data failure must still be swallowed so observability
-    can never break a posting flow."""
+    """A put_metric_data failure is swallowed even with the extra Throttled metric, so observability never breaks posting."""
     from botocore.exceptions import ClientError
     fake_client = mock.Mock()
     fake_client.put_metric_data.side_effect = ClientError(

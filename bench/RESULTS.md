@@ -63,15 +63,11 @@ The findings are not pattern-match noise. Examples (full text in each artifact):
 
 This is a **Shadow vs maintainer-review** bench: Shadow's findings are compared against what the upstream maintainers caught (those fix PRs all merged after human review). Across 9 PRs, Shadow rediscovered the same correctness issues — sometimes in finer-grained detail (3 findings on `#6986`), sometimes with a sharper trigger explanation than the original commit message.
 
-This is **not** a "Shadow vs other AI bots" bench. None of the three repos has an AI review bot installed at the time of this bench (top commenters: humans, Dependabot, GitHub Actions CI). For a head-to-head against another AI bot, see `bench/HEAD_TO_HEAD.md` (in progress).
+This is **not** a "Shadow vs other AI bots" bench. None of the three repos has an AI review bot installed at the time of this bench (top commenters: humans, Dependabot, GitHub Actions CI).
 
 ## Reproducibility
 
-Every bench PR is on a public fork:
-
-- Java: <https://github.com/sudsali/aws-sdk-java-v2/pulls?q=is%3Apr+label%3Anone+bench%3A>
-- Go: <https://github.com/sudsali/karpenter-provider-aws/pulls?q=is%3Apr+bench%3A>
-- Python: <https://github.com/sudsali/powertools-lambda-python/pull/1>
+Each bench PR re-applies a merged upstream fix on a fork of that repository.
 
 Every workflow run uploads `shadow_result.json` with full provenance:
 

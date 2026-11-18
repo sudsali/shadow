@@ -1,9 +1,4 @@
-"""GitHub client retry + rate-limit handling tests.
-
-_get and _post retry on 5xx and on rate-limit 403 with X-RateLimit-Remaining=0.
-On exhaustion the response is returned (caller decides). Connection /
-Timeout errors retry transparently and propagate after max attempts.
-"""
+"""GitHub client retry and rate-limit handling for _get and _post."""
 from unittest import mock
 
 import pytest
@@ -56,7 +51,7 @@ def test_5xx_then_200_retries_and_succeeds(monkeypatch, gh):
 
 
 def test_three_5xx_returns_none(monkeypatch, gh):
-    """After max_attempts of 5xx the request fails; caller logs and moves on."""
+    """After max_attempts of 5xx the request fails."""
     from shadow import github_client as gc
     monkeypatch.setattr(gc.time, "sleep", lambda s: None)
     responses = [_FakeResp(503), _FakeResp(503), _FakeResp(503)]
@@ -67,11 +62,10 @@ def test_three_5xx_returns_none(monkeypatch, gh):
 
 
 def test_403_rate_limit_respects_reset(monkeypatch, gh):
-    """403 with X-RateLimit-Remaining=0 honors X-RateLimit-Reset header."""
+    """A 403 with X-RateLimit-Remaining=0 honors X-RateLimit-Reset."""
     from shadow import github_client as gc
     sleeps = []
     monkeypatch.setattr(gc.time, "sleep", lambda s: sleeps.append(s))
-    # Pin time.time so test is deterministic.
     monkeypatch.setattr(gc.time, "time", lambda: 1000.0)
     responses = [
         _FakeResp(
@@ -83,13 +77,11 @@ def test_403_rate_limit_respects_reset(monkeypatch, gh):
     with mock.patch.object(gc.requests, "get", side_effect=responses):
         result = gh._get("/repos/x/y/issues/1")
     assert result == {"ok": True}
-    # Reset is 3s in the future, exponential default is base_delay=1s; should
-    # sleep ~3s (the larger of the two).
     assert sleeps and sleeps[0] >= 1.0
 
 
 def test_403_without_rate_limit_does_not_retry(monkeypatch, gh):
-    """403 without X-RateLimit-Remaining=0 is permission failure; no retry."""
+    """A 403 without X-RateLimit-Remaining=0 is a permission failure and is not retried."""
     from shadow import github_client as gc
     monkeypatch.setattr(gc.time, "sleep", lambda s: None)
     responses = [_FakeResp(403)]
@@ -100,8 +92,7 @@ def test_403_without_rate_limit_does_not_retry(monkeypatch, gh):
 
 
 def test_403_with_remaining_nonzero_no_retry(monkeypatch, gh):
-    """403 with X-RateLimit-Remaining>0 means a permission failure, not rate
-    limit; no retry."""
+    """A 403 with X-RateLimit-Remaining>0 is a permission failure and is not retried."""
     from shadow import github_client as gc
     monkeypatch.setattr(gc.time, "sleep", lambda s: None)
     responses = [_FakeResp(403, headers={"X-RateLimit-Remaining": "10"})]
@@ -112,7 +103,7 @@ def test_403_with_remaining_nonzero_no_retry(monkeypatch, gh):
 
 
 def test_connection_error_retries(monkeypatch, gh):
-    """ConnectionError retries with exponential backoff up to max_attempts."""
+    """ConnectionError retries up to max_attempts."""
     from shadow import github_client as gc
     sleeps = []
     monkeypatch.setattr(gc.time, "sleep", lambda s: sleeps.append(s))
@@ -125,8 +116,7 @@ def test_connection_error_retries(monkeypatch, gh):
 
 
 def test_connection_error_exhausts_propagates(monkeypatch, gh):
-    """Three ConnectionErrors in a row → propagate (caught by the outer try/
-    except in _get and converted to None)."""
+    """Exhausted ConnectionErrors surface from _get as None."""
     from shadow import github_client as gc
     monkeypatch.setattr(gc.time, "sleep", lambda s: None)
     err = requests.exceptions.ConnectionError("network down")
@@ -136,25 +126,23 @@ def test_connection_error_exhausts_propagates(monkeypatch, gh):
     assert get.call_count == 3
 
 
-def test_post_5xx_then_201_succeeds(monkeypatch, gh):
-    """POST retry on 5xx — same logic as GET, validated independently."""
+def test_post_5xx_is_not_resent(monkeypatch, gh):
+    """A 5xx after a POST may mean the comment landed; resending would duplicate it."""
     from shadow import github_client as gc
     monkeypatch.setattr(gc.time, "sleep", lambda s: None)
     responses = [_FakeResp(502), _FakeResp(201, json_data={"ok": True})]
     with mock.patch.object(gc.requests, "post", side_effect=responses) as post:
         result = gh._post("/repos/x/y/issues/1/comments", {"body": "hi"})
-    assert result is True
-    assert post.call_count == 2
+    assert result is False
+    assert post.call_count == 1
 
 
 def test_max_retry_wait_is_capped(monkeypatch, gh):
-    """A wildly-future Reset header must not block the act() process for
-    minutes; retry delay caps at _MAX_RETRY_WAIT_SECONDS."""
+    """A Reset beyond _MAX_RETRY_WAIT_SECONDS must not block act(); the failure surfaces without sleeping."""
     from shadow import github_client as gc
     sleeps = []
     monkeypatch.setattr(gc.time, "sleep", lambda s: sleeps.append(s))
     monkeypatch.setattr(gc.time, "time", lambda: 1000.0)
-    # Reset 1 hour in the future
     responses = [
         _FakeResp(
             403,
@@ -163,13 +151,12 @@ def test_max_retry_wait_is_capped(monkeypatch, gh):
         _FakeResp(200, json_data={"ok": True}),
     ]
     with mock.patch.object(gc.requests, "get", side_effect=responses):
-        gh._get("/repos/x/y/issues/1")
-    assert sleeps and sleeps[0] <= 60
+        assert gh._get("/repos/x/y/issues/1") is None
+    assert sleeps == []
 
 
 def test_get_pr_files_paginates(monkeypatch, gh):
-    """get_pr_files now paginates with per_page=100; PRs >30 files no longer
-    silently degrade to first page."""
+    """get_pr_files paginates at per_page=100 so PRs over 30 files are not cut to the first page."""
     page1 = [{"filename": f"f{i}.py"} for i in range(100)]
     page2 = [{"filename": f"g{i}.py"} for i in range(50)]
     calls = []
@@ -190,7 +177,7 @@ def test_get_pr_files_paginates(monkeypatch, gh):
 
 
 def test_get_pr_files_stops_at_short_page(monkeypatch, gh):
-    """When a page is < per_page items, stop paginating immediately."""
+    """A page shorter than per_page ends pagination."""
     short_page = [{"filename": "f.py"}]
     calls = []
 

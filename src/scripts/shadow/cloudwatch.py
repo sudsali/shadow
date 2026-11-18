@@ -1,16 +1,5 @@
-"""CloudWatch custom-metrics emitter.
-
-Emits a small batch of Shadow operational metrics into the adopter's AWS
-account so they can graph Shadow as part of their existing observability.
-Best-effort: a CloudWatch failure NEVER blocks the bot from posting findings.
-
-Dimensions: Repository (GITHUB_REPOSITORY), Pipeline, and Reason (the
-action/skip cause) on every datum where a reason is set.
-Namespace: Shadow (the CFN Launch Stack policy is scoped to this exact
-namespace via a `cloudwatch:namespace` condition; setting
-SHADOW_CLOUDWATCH_NAMESPACE to anything else requires updating the IAM
-policy too, otherwise PutMetricData returns AccessDenied).
-"""
+"""Best-effort CloudWatch metrics emitter; a failure never blocks posting.
+The IAM policy pins namespace `Shadow`, so another SHADOW_CLOUDWATCH_NAMESPACE gets AccessDenied."""
 import logging
 import os
 from datetime import datetime, timezone
@@ -23,21 +12,13 @@ _DEFAULT_NAMESPACE = "Shadow"
 
 def emit_metrics(*, repository, metrics, action, pipeline="agentic", region=None, reason=None,
                   base_metrics=True, post_failure_count=0, slack_failure_count=0):
-    """Push a small batch of metrics to CloudWatch. Returns (ok, reason);
-    callers never fail on it — metrics are observability, not a prerequisite.
-
-    `reason` is keyed on the prefix before the first `:` so a (model, exception)
-    reason can't mint a fresh dimension stream per combo. `base_metrics=False`
-    lets act()'s post-failure path emit only PostFailures/SlackDeliveryFailures
-    without double-counting Invocations."""
+    """Return (ok, reason); never raises. Only `reason`'s prefix before `:` becomes a dimension.
+    base_metrics=False emits only the failure counters, so Invocations is not double-counted."""
     if os.getenv("SHADOW_CLOUDWATCH_DISABLED", "").lower() == "true":
         return False, "disabled by env"
     namespace = os.getenv("SHADOW_CLOUDWATCH_NAMESPACE", _DEFAULT_NAMESPACE)
     if namespace != _DEFAULT_NAMESPACE:
-        # CFN policy hardcodes namespace=Shadow; an override produces
-        # AccessDenied and silently drops every metric. Log loud once so
-        # the misconfig surfaces in workflow logs instead of cratering
-        # observability without a trace.
+        # Otherwise every metric is dropped by AccessDenied with no trace.
         logger.error(
             "SHADOW_CLOUDWATCH_NAMESPACE=%r differs from CFN-pinned %r; "
             "PutMetricData will fail with AccessDenied. Update the IAM "
@@ -50,11 +31,14 @@ def emit_metrics(*, repository, metrics, action, pipeline="agentic", region=None
     try:
         import boto3
         from botocore.exceptions import ClientError, BotoCoreError, NoCredentialsError
+        from botocore.config import Config
     except ImportError:
         return False, "boto3 unavailable"
 
     try:
-        client = boto3.client("cloudwatch", region_name=region or os.getenv("AWS_REGION") or "us-east-1")
+        # botocore defaults (60s timeouts, 5 attempts) would stall the run on an unreachable endpoint.
+        client = boto3.client("cloudwatch", region_name=region or os.getenv("AWS_REGION") or "us-east-1",
+                              config=Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2}))
     except (ClientError, BotoCoreError, NoCredentialsError) as e:
         return False, f"cloudwatch client init failed: {type(e).__name__}"
 
@@ -64,11 +48,7 @@ def emit_metrics(*, repository, metrics, action, pipeline="agentic", region=None
         {"Name": "Pipeline", "Value": pipeline},
     ]
     if reason:
-        # Bound dimension cardinality to the documented finite reason set
-        # (rate_limited, throttled, bedrock_unavailable, investigator_empty,
-        # critic_failed, reporter_failed, post_failure, …). Compound reasons
-        # like "bedrock_unavailable: model:Exc" would otherwise mint one
-        # unique stream per model+exception combo at ~$0.30/month each.
+        # Each distinct dimension value is a billed metric stream, so drop the ": model:Exc" detail.
         reason_str = str(reason).strip().split(":", 1)[0].strip()
         # Truncate to dimension-value limit; CloudWatch rejects above 256.
         dims.append({"Name": "Reason", "Value": reason_str[:250] or "unknown"})
@@ -95,9 +75,7 @@ def _build_metric_data(metrics, action, dims, timestamp,
         return
 
     def _is_real_number(v):
-        # bool is an int subclass; True passing through as 1.0 silently emits
-        # CostPerPR=1.0 / CriticOverturnRate=100% from a model that returned
-        # a boolean where a number belonged.
+        # bool is an int subclass; a stray True must not emit as 1.0.
         return isinstance(v, (int, float)) and not isinstance(v, bool)
 
     def _datum(name, value, unit="None"):
@@ -116,27 +94,17 @@ def _build_metric_data(metrics, action, dims, timestamp,
 
         overturn = metrics.get("critic_overturn_rate")
         if _is_real_number(overturn):
-            # Reported as a percentage so CloudWatch graphs are readable.
             yield _datum("CriticOverturnRate", overturn * 100.0, unit="Percent")
 
         totals = metrics.get("totals") or {}
-        in_tok = totals.get("input_tokens") or 0
-        out_tok = totals.get("output_tokens") or 0
+        in_tok, out_tok = (v if _is_real_number(v) else 0 for v in (totals.get("input_tokens"), totals.get("output_tokens")))
         yield _datum("InputTokens", in_tok, unit="Count")
         yield _datum("OutputTokens", out_tok, unit="Count")
 
-        # 1 = analyze() reached _write_artifact for this PR; helps graph
-        # fleet-wide invocation rate against errors. Only emitted from the
-        # analyze artifact path — act()'s post-failure path passes
-        # base_metrics=False so PostFailures rides on a dedicated metric
-        # instead of double-counting the divisor.
         yield _datum("Invocations", 1, unit="Count")
         if action == "ESCALATE":
             yield _datum("Escalations", 1, unit="Count")
-        # SKIP=throttled = Bedrock capacity hit, not a triage decision.
-        # Operators distinguish these from triage SKIPs (already_commented,
-        # author_is_bot, …) — a 200-PR throttle storm would otherwise hide
-        # in normal SKIP volume.
+        # A throttle storm would otherwise hide inside normal triage SKIP volume.
         if action == "SKIP":
             for d in dims:
                 if d.get("Name") == "Reason" and "throttled" in str(d.get("Value", "")):
@@ -146,8 +114,6 @@ def _build_metric_data(metrics, action, dims, timestamp,
     if post_failure_count > 0:
         yield _datum("PostFailures", post_failure_count, unit="Count")
 
-    # Slack is best-effort (never fails the run), but a silent drop means a
-    # Slack-only team's escalation channel goes dark with no signal. Emit a
-    # dedicated failure metric so the drop is graphable alongside Escalations.
+    # Slack failures never fail the run, so this is the only signal a Slack-only team's channel went dark.
     if slack_failure_count > 0:
         yield _datum("SlackDeliveryFailures", slack_failure_count, unit="Count")

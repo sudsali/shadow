@@ -1,12 +1,4 @@
-"""_user_dissatisfied: phrase-anchored escalation signal.
-
-Old loose substrings ("maintainer", "doesn't work", "still broken") matched
-legitimate user prose like "thanks, maintainer team!" or
-"this code doesn't work because foo is null" and silently turned a friendly
-follow-up or a fresh bug report into an escalation. New tokens are full
-phrases the user would write to express dissatisfaction with the bot
-specifically.
-"""
+"""_user_dissatisfied escalates only on full phrases about the bot, not loose substrings in ordinary prose."""
 from shadow.main import _DISSATISFACTION_SIGNALS, _user_dissatisfied
 
 
@@ -24,8 +16,7 @@ def _bot(body, login="github-actions[bot]"):
 
 
 def test_legitimate_thank_you_not_dissatisfaction():
-    """The old "maintainer" substring matched 'thanks, maintainer team!'.
-    This is a friendly close-out, not an escalation request."""
+    """'thanks, maintainer team!' is a friendly close-out, not an escalation request."""
     cfg = _FakeCfg()
     comments = [
         _user("got an issue"),
@@ -36,9 +27,7 @@ def test_legitimate_thank_you_not_dissatisfaction():
 
 
 def test_legitimate_bug_report_not_dissatisfaction():
-    """The old "doesn't work" substring matched
-    'this code doesn't work because foo is null', which is a *bug report*
-    about the codebase, not dissatisfaction with the bot."""
+    """A bug report about the codebase is not dissatisfaction with the bot."""
     cfg = _FakeCfg()
     comments = [
         _user("got an issue"),
@@ -49,8 +38,7 @@ def test_legitimate_bug_report_not_dissatisfaction():
 
 
 def test_legitimate_status_update_not_dissatisfaction():
-    """The old "still broken" substring matched a status report. Status
-    information is signal, not escalation intent."""
+    """A status report is not escalation intent."""
     cfg = _FakeCfg()
     comments = [
         _user("got an issue"),
@@ -96,9 +84,7 @@ def test_empty_comments_returns_false():
 
 
 def test_bot_self_reply_not_dissatisfaction():
-    """Last comment authored by the bot must never trigger escalation,
-    regardless of body content (the bot might quote a user's
-    dissatisfaction phrase in its own reply)."""
+    """A bot-authored last comment never escalates, even when it quotes a dissatisfaction phrase."""
     cfg = _FakeCfg()
     comments = [
         _user("got an issue"),
@@ -108,8 +94,7 @@ def test_bot_self_reply_not_dissatisfaction():
 
 
 def test_bot_self_reply_with_custom_actor_not_dissatisfaction():
-    """Same protection holds when the adopter has set bot_actor to a
-    non-default login: dedup via _is_bot_comment must respect it."""
+    """The bot-author exemption follows a custom bot_actor."""
     cfg = _FakeCfg(bot_actor="shadow-bot[bot]")
     comments = [
         _user("got an issue"),
@@ -119,21 +104,16 @@ def test_bot_self_reply_with_custom_actor_not_dissatisfaction():
 
 
 def test_dissatisfaction_signals_are_phrase_anchored():
-    """Guard against regression: no token should be a single common word
-    that overlaps with normal prose. Each signal must be a multi-word
-    phrase (or a tight 2-word combo unambiguous in context)."""
+    """Every signal is a multi-word phrase, never a single common word."""
     for token in _DISSATISFACTION_SIGNALS:
         assert " " in token, f"single-word token {token!r} risks substring false-positives"
-        # Bare "maintainer" / "broken" had been the regression. Sanity-check
-        # they're gone.
         assert token != "maintainer"
         assert token != "doesn't work"
         assert token != "still broken"
 
 
 def test_case_insensitive_match():
-    """Body is lowercased before match so users typing in title case still
-    trigger escalation."""
+    """Matching is case-insensitive."""
     cfg = _FakeCfg()
     comments = [
         _user("got an issue"),

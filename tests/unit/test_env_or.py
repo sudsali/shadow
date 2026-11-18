@@ -28,14 +28,12 @@ def test_whitespace_env_falls_through_to_yaml(monkeypatch):
 
 
 def test_strips_yaml_whitespace(monkeypatch):
-    # Symmetric strip: a yaml-quoted "  python  " shouldn't leak whitespace
-    # into a downstream consumer that an env var of the same value wouldn't.
+    # An env var of the same value would be stripped, so yaml must be too.
     monkeypatch.delenv("SHADOW_TEST_VAR", raising=False)
     assert env_or("SHADOW_TEST_VAR", "  spaced  ", "default") == "spaced"
 
 
 def test_yaml_int_passes_through(monkeypatch):
-    # env_or doesn't coerce types; downstream callers wrap with
-    # _str_or_default so an int doesn't crash file-system code.
+    # Coercion is left to _str_or_default in callers.
     monkeypatch.delenv("SHADOW_TEST_VAR", raising=False)
     assert env_or("SHADOW_TEST_VAR", 123, "default") == 123

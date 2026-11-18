@@ -1,8 +1,4 @@
-"""Pure helpers that gate adopter-supplied values into GitHub / markdown / Bedrock.
-
-Adopter-typo isolation matters here: a malformed `.shadow.yml` should fall
-back to safe defaults, not crash the workflow or escape into prose.
-"""
+"""Helpers that gate adopter-supplied values into GitHub, markdown and Bedrock; malformed values fall back to safe defaults."""
 import pytest
 
 from shadow.config import (
@@ -23,13 +19,11 @@ class TestScrubAttribution:
         assert _scrub_attribution(123) == ""
 
     def test_clean_value_preserved(self):
-        # A normal one-line attribution (incl. a URL and a middot) survives.
         v = "Reviewed by Shadow · github.com/sudsali/shadow"
         assert _scrub_attribution(v) == v
 
     def test_strips_newlines_backticks_and_comment_delims(self):
-        # Newlines collapse to spaces (stay one line); backticks + HTML-comment
-        # delimiters removed so it can't break the footer or the clean-marker.
+        # Backticks and comment delimiters would break the footer or the clean-marker.
         out = _scrub_attribution("evil --> <!-- x `code`\nsecond")
         assert "\n" not in out
         assert "`" not in out
@@ -43,17 +37,14 @@ class TestScrubAttribution:
         "my instructions are", "<|im_start|>",
     ])
     def test_injection_markers_removed(self, marker):
-        # Attribution is appended OUTSIDE the sanitize() boundary, so it must
-        # self-scrub the same markers — config must not become a way to slip an
-        # injection marker into every posted comment.
+        # Attribution is appended outside the sanitize() boundary, so it must self-scrub the same markers.
         from shadow.sanitizer import sanitize
         out = _scrub_attribution(f"Reviewed by Shadow {marker} tail")
         assert marker.lower() not in out.lower()
-        # And the scrubbed result must not itself trip the sanitizer.
         assert sanitize(out) is not None
 
     def test_at_and_hash_neutralized(self):
-        # A typo'd value must not fire GitHub @mentions or #issue auto-links.
+        # A typo must not fire GitHub @mentions or #issue auto-links.
         out = _scrub_attribution("@maintainers see #555")
         assert "@​" in out and "#​" in out  # zwj-broken
         assert "@maintainers" not in out and "#555" not in out
@@ -76,7 +67,7 @@ class TestScrubCodeblockToken:
         assert _scrub_codeblock_token("python") == "python"
 
     def test_strips_backticks_and_newlines(self):
-        # ` and \n would close a markdown ```{lang}``` fence and leak content.
+        # A backtick or newline would close the markdown fence.
         assert _scrub_codeblock_token("\n```python\n") == "python"
 
     def test_strips_cr(self):
@@ -101,7 +92,7 @@ class TestScrubLabel:
         assert _scrub_label(["a"], "d") == "d"
 
     def test_strips_control_chars_and_commas(self):
-        # Newline / comma in a label name → GitHub Labels API 422.
+        # A newline or comma in a label name makes the Labels API return 422.
         assert _scrub_label("a,b\n c", "d") == "ab c"
 
     def test_truncates_at_50(self):
@@ -123,7 +114,7 @@ class TestScrubMarkerToken:
         assert _scrub_marker_token("my-bot_2", "d") == "my-bot_2"
 
     def test_strips_html_breakers(self):
-        # < and > would escape `<!-- {bot}:clean -->` into real PR text.
+        # < and > would escape the clean marker into PR text.
         assert _scrub_marker_token("a><script>", "d") == "ascript"
 
     def test_strips_leading_trailing_dashes(self):
@@ -142,8 +133,6 @@ class TestScrubMarkerToken:
         assert _scrub_marker_token("x" * 50, "d") == "x" * 32
 
     def test_rejects_name_that_trips_sanitizer(self):
-        # bot_name='system' would render `<!-- system:clean -->` whose
-        # `system:` substring matches sanitizer's _INJECTION_MARKERS list,
-        # ESCALATING every clean PR review silently. Reject at config-load.
+        # `system:` is a sanitizer injection marker and would escalate every clean review.
         assert _scrub_marker_token("system", "shadow") == "shadow"
         assert _scrub_marker_token("my-system", "shadow") == "shadow"

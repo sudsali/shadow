@@ -89,7 +89,7 @@ in that order — the higher tag implies the lower one (a BUG is also a MISSING_
 </severity_guide>
 
 <confidence_guide>
-Score each finding 1-10. The Reporter posts only findings with CONFIDENCE >= 8.
+Score each finding 1-10. The Reporter drops findings below its confidence threshold, so a higher score makes a finding more likely to be posted.
 
 - 10: evidence is direct and immediate (you read the line; the bug mechanism is obvious from one file).
 - 8-9: reproduced via grep + read; you traced the call path; one or more callers confirm impact.

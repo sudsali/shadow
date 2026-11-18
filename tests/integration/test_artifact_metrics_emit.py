@@ -1,7 +1,4 @@
-"""Every _write_artifact call now emits CloudWatch — including SKIP /
-ESCALATE paths outside the agent pipeline. Validates that the issue path,
-author_is_bot, and prompt_load_failed flows all reach CloudWatch's
-emit_metrics so operator dashboards undercount no flow."""
+"""Every _write_artifact call emits CloudWatch metrics, including SKIP and ESCALATE paths outside the agent pipeline."""
 import importlib
 import json
 import os
@@ -28,8 +25,7 @@ def _import():
 
 
 def test_skip_artifact_emits_cloudwatch():
-    """A SKIP write (e.g. author_is_bot) must reach the CloudWatch emitter
-    so Invocations counts every run."""
+    """A SKIP write reaches the CloudWatch emitter so Invocations counts every run."""
     m = _import()
     with mock.patch.object(m, "_emit_cloudwatch_for_artifact") as emit:
         m._write_artifact({"action": "SKIP", "reason": "author_is_bot"})
@@ -40,8 +36,7 @@ def test_skip_artifact_emits_cloudwatch():
 
 
 def test_escalate_artifact_emits_cloudwatch():
-    """ESCALATE writes from non-pipeline paths must also emit so operators
-    see all escalations on the dashboard, not just agent-pipeline ones."""
+    """ESCALATE writes from non-pipeline paths also emit."""
     m = _import()
     with mock.patch.object(m, "_emit_cloudwatch_for_artifact") as emit:
         m._write_artifact({
@@ -54,8 +49,7 @@ def test_escalate_artifact_emits_cloudwatch():
 
 
 def test_emit_cloudwatch_for_artifact_uses_reason_dim(monkeypatch):
-    """The reason from the artifact propagates to the Reason dimension on
-    every CloudWatch metric so dashboards group by cause."""
+    """The artifact's reason propagates to the Reason dimension."""
     m = _import()
     captured = {}
 
@@ -64,9 +58,7 @@ def test_emit_cloudwatch_for_artifact_uses_reason_dim(monkeypatch):
         captured["action"] = action
         return True, "ok"
 
-    # Patch the actual cloudwatch module's emit_metrics; mocking via
-    # sys.modules doesn't work once shadow.cloudwatch has already been
-    # imported (the parent package's namespace caches the resolved module).
+    # Patch the module attribute; sys.modules mocking fails once shadow.cloudwatch is imported.
     from shadow import cloudwatch as cw
     with mock.patch.object(cw, "emit_metrics", fake_emit):
         m._emit_cloudwatch_for_artifact({
@@ -77,8 +69,7 @@ def test_emit_cloudwatch_for_artifact_uses_reason_dim(monkeypatch):
 
 
 def test_emit_cloudwatch_falls_back_to_action_when_no_reason(monkeypatch):
-    """An artifact without a reason (e.g. RESPOND happy path) still emits;
-    Reason dim falls back to the action label so every metric carries one."""
+    """An artifact without a reason still emits, with the action as the Reason."""
     m = _import()
     captured = {}
 
@@ -93,8 +84,7 @@ def test_emit_cloudwatch_falls_back_to_action_when_no_reason(monkeypatch):
 
 
 def test_emit_cloudwatch_skips_when_no_repository(monkeypatch):
-    """No GITHUB_REPOSITORY → silent skip (avoids tests writing artifacts to
-    /tmp during pytest from spamming a real CloudWatch namespace)."""
+    """With no GITHUB_REPOSITORY the emit is skipped, so local runs cannot spam a real CloudWatch namespace."""
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
     m = _import()
     from shadow import cloudwatch as cw
@@ -105,9 +95,7 @@ def test_emit_cloudwatch_skips_when_no_repository(monkeypatch):
 
 
 def test_post_failure_emits_dedicated_metric_without_invocations_double_count():
-    """When act() detects a False posted_status, _emit_post_metrics fires with
-    base_metrics=False so analyze()'s Invocations count isn't doubled, and a
-    `post_failure_count` rides as the dedicated PostFailures metric."""
+    """A failed post emits PostFailures with base_metrics=False so analyze()'s Invocations are not doubled."""
     m = _import()
     captured = {}
 
@@ -129,11 +117,25 @@ def test_post_failure_emits_dedicated_metric_without_invocations_double_count():
 
 
 def test_post_failure_no_emit_when_all_succeeded():
-    """All-True posted_status → no emission; the metric only fires for
-    actual failures so the alert doesn't trip on healthy days."""
+    """An all-True posted_status emits nothing, so the alert stays quiet on healthy days."""
     m = _import()
     from shadow import cloudwatch as cw
     fake_emit = mock.Mock()
     with mock.patch.object(cw, "emit_metrics", fake_emit):
         m._emit_post_metrics("RESPOND", {"comment": True, "labels": True}, "agentic")
     fake_emit.assert_not_called()
+
+
+@pytest.mark.parametrize("data, expected", [({"is_pr": False}, "issue"), ({"is_pr": True}, "agentic"),
+                                            ({}, "issue"), ({"pipeline": "agentic"}, "agentic")])
+def test_artifact_metrics_name_the_surface(data, expected):
+    m = _import()
+    captured = {}
+
+    def fake_emit(*, repository, metrics, action, pipeline, reason):
+        captured["pipeline"] = pipeline
+        return True, "ok"
+    from shadow import cloudwatch as cw
+    with mock.patch.object(cw, "emit_metrics", fake_emit):
+        m._emit_cloudwatch_for_artifact({"action": "ESCALATE", "metrics": {"totals": {}}, **data})
+    assert captured["pipeline"] == expected

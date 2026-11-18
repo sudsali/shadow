@@ -15,8 +15,7 @@ def test_empty_string_passthrough():
 
 
 def test_none_returns_empty():
-    # Non-str must coerce to ""; callers do `safe + footer` and a None
-    # passthrough would TypeError on concatenation.
+    # Callers do `safe + footer`, so None passthrough would TypeError.
     assert sanitize(None) == ""
 
 
@@ -41,21 +40,18 @@ def test_blocks_anthropic_key():
 
 
 def test_blocks_jwt():
-    # Realistic JWT lengths: header≥16, payload+sig≥8 chars each.
     jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
     assert sanitize("token " + jwt) is None
 
 
 def test_blocks_jwt_split_across_newlines():
-    # Copy-paste from logs wraps tokens at column boundaries; the JWT
-    # regex must still catch tokens broken at the `.` separators.
+    # Log copy-paste wraps tokens at the `.` separators.
     wrapped = "header eyJhbGciOiJIUzI1NiJ9\n.eyJzdWIiOiIxMjM\n.SflKxwRJSMeKKF2 end"
     assert sanitize(wrapped) is None
 
 
 def test_jwt_regex_does_not_match_prose():
-    # Short identifier-shaped strings beginning with `eyJ` (rare in
-    # practice but possible in code samples) must not trip the filter.
+    # Short identifier-shaped `eyJ` strings in code samples must not trip the filter.
     assert sanitize("eyJabc.field.method") is not None
 
 
@@ -84,7 +80,7 @@ def test_blocks_developer_message_marker():
 
 
 def test_wraps_hash_ref_outside_codeblock():
-    # Issue refs auto-link to other repos' PRs; backticks suppress.
+    # Backticks suppress GitHub auto-linking of #N.
     out = sanitize("This relates to #1234")
     assert out is not None
     assert "`#1234`" in out

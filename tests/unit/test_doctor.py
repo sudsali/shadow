@@ -1,6 +1,4 @@
-"""shadow doctor preflight checks. AWS-dependent checks (STS, Bedrock)
-are tested via mocks at the function boundary; YAML and prompt checks
-hit real fixtures."""
+"""shadow doctor preflight checks; AWS-dependent checks are mocked at the function boundary."""
 import argparse
 import tempfile
 from pathlib import Path
@@ -69,7 +67,6 @@ def test_check_shadow_yml_valid_passes(tmp_path):
 
 
 def test_check_shadow_yml_bad_yaml_fails(tmp_path):
-    # Real malformed yaml — unbalanced brace.
     (tmp_path / ".shadow.yml").write_text("codebase: {src_dir: [}")
     r = doctor._Result()
     doctor._check_shadow_yml(_Args(repo_root=str(tmp_path)), r)
@@ -86,7 +83,6 @@ def test_check_shadow_yml_nonexistent_src_dir_fails(tmp_path):
 
 
 def test_check_prompts_loadable_passes_in_repo():
-    # Run from the repo so prompts/*.txt actually exist.
     r = doctor._Result()
     doctor._check_prompts_loadable(_Args(), r)
     assert r.fails == 0
@@ -94,27 +90,24 @@ def test_check_prompts_loadable_passes_in_repo():
 
 
 def test_check_prompts_validates_all_surfaces(capsys):
-    # The doctor must validate every prompt the bot loads, not just the 5 PR
-    # ones — the PASS message reports the true count (8) across all surfaces.
+    # The doctor must validate every prompt the bot loads, not just the PR ones.
     from shadow import prompts
     r = doctor._Result()
     doctor._check_prompts_loadable(_Args(), r)
     assert r.fails == 0
     out = capsys.readouterr().out
     assert str(len(prompts._ACTIVE_PROMPTS)) in out
-    assert len(prompts._ACTIVE_PROMPTS) == 8  # 5 PR + issue-classify/respond/followup
+    assert len(prompts._ACTIVE_PROMPTS) == 8
 
 
 def test_check_prompts_fails_when_issue_prompt_missing(monkeypatch, tmp_path):
-    # An install missing only the issue-path prompts (partial fork / bad pin)
-    # must FAIL preflight — previously invisible because doctor only saw the 5
-    # PR prompts. Point the prompts dir at a tmp dir holding only the PR files.
+    # A partial fork holding only the PR prompts must fail preflight.
     from shadow import prompts
     for _stage, _env, filename, _fb in prompts._ACTIVE_PROMPTS:
         if filename.startswith("pr-"):
             (tmp_path / filename).write_text("stub PR prompt")
     monkeypatch.setattr(prompts, "_PROMPTS_DIR", tmp_path)
-    # Clear any inline/SM overrides so resolution hits the (missing) disk file.
+    # Overrides would hide the missing disk file.
     for _stage, env_var, _filename, _fb in prompts._ACTIVE_PROMPTS:
         monkeypatch.delenv(env_var, raising=False)
         monkeypatch.delenv(f"SM_{env_var}", raising=False)
@@ -124,20 +117,17 @@ def test_check_prompts_fails_when_issue_prompt_missing(monkeypatch, tmp_path):
 
 
 def test_check_prompts_warns_on_silent_sm_fallback(monkeypatch):
-    # S1 regression: an SM-configured commit prompt whose secret MISSES silently
-    # falls back to the bundled disk default (loaded=True). The doctor must WARN
-    # — a green check here would certify a misconfigured BYO setup as healthy.
+    # A silent disk fallback loads fine, so only a WARN stops a misconfigured BYO setup passing as healthy.
     from shadow import prompts
-    monkeypatch.setattr(prompts, "_read_from_sm", lambda name: "")  # every SM miss
+    monkeypatch.setattr(prompts, "_read_from_sm", lambda name: "")
     monkeypatch.setenv("SM_PR_CRITIC_COMMIT_PROMPT", "my-bot/pr-critic-commit-prompt")
     r = doctor._Result()
     doctor._check_prompts_loadable(_Args(), r)
-    assert r.fails == 0          # commit prompt still loads (disk fallback)
-    assert r.warns == 1          # but the doctor flags the silent fallback
+    assert r.fails == 0
+    assert r.warns == 1
 
 
 def test_check_prompts_no_warn_when_sm_hits(monkeypatch):
-    # Contrast: SM configured AND hits → source is sm:, no warn.
     from shadow import prompts
     monkeypatch.setattr(prompts, "_read_from_sm", lambda name: "CUSTOM COMMIT")
     monkeypatch.setenv("SM_PR_CRITIC_COMMIT_PROMPT", "my-bot/pr-critic-commit-prompt")
@@ -147,11 +137,9 @@ def test_check_prompts_no_warn_when_sm_hits(monkeypatch):
 
 
 def test_check_prompts_warns_lists_all_fallen_back_stages(monkeypatch, capsys):
-    # Multi-stage: BOTH commit prompts configured-but-missing must both appear
-    # in the single WARN — guards against a regression that reports only the
-    # first fallen-back stage.
+    # The single WARN must name every fallen-back stage, not just the first.
     from shadow import prompts
-    monkeypatch.setattr(prompts, "_read_from_sm", lambda name: "")  # all miss
+    monkeypatch.setattr(prompts, "_read_from_sm", lambda name: "")
     monkeypatch.setenv("SM_PR_INVESTIGATOR_COMMIT_PROMPT", "my-bot/pr-investigator-commit-prompt")
     monkeypatch.setenv("SM_PR_CRITIC_COMMIT_PROMPT", "my-bot/pr-critic-commit-prompt")
     r = doctor._Result()
@@ -162,8 +150,7 @@ def test_check_prompts_warns_lists_all_fallen_back_stages(monkeypatch, capsys):
 
 
 def test_check_slack_unset_passes(monkeypatch):
-    # Slack is optional/off-by-default — an unset webhook is an informational
-    # PASS, never a WARN/FAIL.
+    # Slack is optional, so an unset webhook is a PASS.
     monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
     r = doctor._Result()
     doctor._check_slack(_Args(), r)
@@ -182,14 +169,13 @@ def test_check_slack_malformed_warns_without_leaking_url(monkeypatch, capsys):
     r = doctor._Result()
     doctor._check_slack(_Args(), r)
     assert r.warns == 1 and r.fails == 0
-    # The URL (potential credential) must not be echoed into doctor output.
+    # The URL is a credential.
     assert "SECRETTOKEN" not in capsys.readouterr().out
 
 
 def test_main_returns_nonzero_on_fails(monkeypatch, capsys):
     monkeypatch.delenv("AWS_ROLE_ARN", raising=False)
-    # The bedrock + STS checks will fail without creds — that's enough to
-    # confirm the exit-code branch.
+    # The bedrock and STS checks fail without creds.
     rc = doctor.main(["--region", "us-east-1", "--repo-root", "/tmp/nonexistent-repo-xyz"])
     assert rc == 1
 
@@ -208,10 +194,9 @@ def test_main_passes_when_no_fails(monkeypatch, tmp_path, capsys):
 
 
 def test_check_guardrail_unset_warns_with_actionable_fix(monkeypatch):
-    """No GUARDRAIL_ID set — doctor must WARN (not fail), and the fix
-    line must mention the CFN GuardrailId output so adopters know where
-    the value comes from."""
+    """An unset GUARDRAIL_ID is a WARN, not a FAIL, once the require check is opted out."""
     monkeypatch.delenv("GUARDRAIL_ID", raising=False)
+    monkeypatch.setenv("BOT_REQUIRE_GUARDRAIL", "false")
     r = doctor._Result()
     doctor._check_guardrail(_Args(region="us-east-1"), r)
     assert r.warns == 1
@@ -219,8 +204,7 @@ def test_check_guardrail_unset_warns_with_actionable_fix(monkeypatch):
 
 
 def test_check_guardrail_set_calls_get_guardrail(monkeypatch):
-    """GUARDRAIL_ID set — doctor must call bedrock:GetGuardrail and PASS
-    when the call succeeds. Mocks boto3 to avoid a live AWS dependency."""
+    """A set GUARDRAIL_ID makes doctor call bedrock:GetGuardrail and PASS on success."""
     monkeypatch.setenv("GUARDRAIL_ID", "gr-abc123")
     monkeypatch.setenv("GUARDRAIL_VERSION", "1")
     calls = []
@@ -232,7 +216,7 @@ def test_check_guardrail_set_calls_get_guardrail(monkeypatch):
 
     class _MockBoto3:
         @staticmethod
-        def client(name, region_name):
+        def client(name, region_name, **_kw):
             assert name == "bedrock"
             return _MockBedrock()
 
@@ -242,7 +226,6 @@ def test_check_guardrail_set_calls_get_guardrail(monkeypatch):
     doctor._check_guardrail(_Args(region="us-east-1"), r)
     assert r.fails == 0
     assert r.warns == 0
-    # Confirm the call really went through with the configured version.
     assert calls == [{
         "guardrailIdentifier": "gr-abc123",
         "guardrailVersion": "1",
@@ -250,9 +233,7 @@ def test_check_guardrail_set_calls_get_guardrail(monkeypatch):
 
 
 def test_check_guardrail_failed_get_call_reports_failure(monkeypatch):
-    """If GetGuardrail raises (typo'd ID, missing permission, region
-    mismatch), doctor FAILs with an actionable message naming the three
-    most likely causes — not a generic 'AWS error'."""
+    """A GetGuardrail error (typo'd ID, permission, region) is a FAIL."""
     monkeypatch.setenv("GUARDRAIL_ID", "gr-typo")
     monkeypatch.delenv("GUARDRAIL_VERSION", raising=False)
 
@@ -268,11 +249,91 @@ def test_check_guardrail_failed_get_call_reports_failure(monkeypatch):
 
     class _MockBoto3:
         @staticmethod
-        def client(name, region_name):
+        def client(name, region_name, **_kw):
             return _MockBedrock()
 
     import sys as _sys
     monkeypatch.setitem(_sys.modules, "boto3", _MockBoto3)
     r = doctor._Result()
     doctor._check_guardrail(_Args(region="us-east-1"), r)
+    assert r.fails == 1
+
+
+def test_check_prompts_warns_when_maintainer_profile_bypasses_custom_prompts(monkeypatch, tmp_path):
+    # Only base secrets exist; under the maintainer profile three stages load bundled files instead.
+    from shadow import prompts
+    (tmp_path / ".shadow.yml").write_text("review:\n  profile: maintainer\n")
+    monkeypatch.delenv("BOT_REVIEW_PROFILE", raising=False)
+    for _stage, env_var, filename, _fb in prompts._ACTIVE_PROMPTS:
+        monkeypatch.setenv(f"SM_{env_var}", f"acme/{filename[:-4]}-prompt")
+    monkeypatch.setattr(prompts, "_read_from_sm", lambda name: "" if "maintainer" in name else "custom")
+    r = doctor._Result()
+    try:
+        doctor._check_prompts_loadable(_Args(repo_root=str(tmp_path)), r)
+    finally:
+        prompts.set_profile("precise")
+    # Core critic/reporter fail closed on the maintainer-secret miss; the commit prompt only warns.
+    assert (r.fails, r.warns) == (1, 0)
+
+
+def test_check_shadow_yml_fails_on_src_dir_runtime_rejects(tmp_path):
+    (tmp_path / ".shadow.yml").write_text("codebase:\n  src_dir: ../..\n")
+    r = doctor._Result()
+    doctor._check_shadow_yml(_Args(repo_root=str(tmp_path)), r)
+    assert r.fails == 1
+
+
+@pytest.mark.parametrize("body", ["codebase: src\n", "- a\n- b\n", "codebase:\n  src_dir: 5\n"])
+def test_check_shadow_yml_survives_odd_yaml(tmp_path, body):
+    (tmp_path / ".shadow.yml").write_text(body)
+    doctor._check_shadow_yml(_Args(repo_root=str(tmp_path)), doctor._Result())
+
+
+def test_bedrock_probe_sends_no_temperature(monkeypatch):
+    # A model that rejects temperature runs fine in production (it retries without it); the probe must not fail it.
+    import boto3
+    seen = []
+
+    class _Client:
+        def converse(self, **kwargs):
+            seen.append(kwargs)
+            return {}
+    monkeypatch.setattr(boto3, "client", lambda *a, **k: _Client())
+    for var in ("BEDROCK_MODEL_ID", "BEDROCK_REPORTER_MODEL_ID", "BEDROCK_CRITIC_MODEL_ID", "BEDROCK_ISSUE_MODEL_ID"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "us.anthropic.claude-opus-10-0")  # a family the no-sampling pattern misses
+    r = doctor._Result()
+    doctor._check_bedrock_access(_Args(region="us-east-1", repo_root="/nonexistent"), r)
+    assert seen and all("temperature" not in k["inferenceConfig"] for k in seen)
+
+
+def test_doctor_aws_clients_fail_fast(monkeypatch):
+    # botocore's default 60s timeout with retries would stall a preflight check for minutes.
+    import boto3
+    from botocore.exceptions import BotoCoreError
+    seen = {}
+
+    def _client(name, **kw):
+        seen[name] = kw.get("config")
+        raise BotoCoreError()
+    monkeypatch.setattr(boto3, "client", _client)
+    monkeypatch.setenv("GUARDRAIL_ID", "gr-x")
+    args = _Args(region="us-east-1", repo_root="/nonexistent")
+    doctor._check_sts_caller(args, doctor._Result(), "arn")
+    doctor._check_guardrail(args, doctor._Result())
+    monkeypatch.setattr(boto3, "client", lambda name, **kw: seen.__setitem__(name, kw.get("config")) or _Never())
+    doctor._check_bedrock_access(args, doctor._Result())
+    assert set(seen) == {"sts", "bedrock", "bedrock-runtime"}
+    for cfg in seen.values():
+        assert cfg.connect_timeout <= 5 and cfg.read_timeout <= 30 and cfg.retries["max_attempts"] <= 2
+
+
+class _Never:
+    def converse(self, **_kw):
+        return {}
+
+
+def test_bedrock_client_construction_error_is_a_fail_not_a_crash():
+    r = doctor._Result()
+    doctor._check_bedrock_access(_Args(region="bad region!", repo_root="/nonexistent"), r)
     assert r.fails == 1

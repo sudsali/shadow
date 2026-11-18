@@ -6,8 +6,8 @@ name: Shadow Review (reusable)
 
 # Two-job security split — canonical defense against pull_request_target
 # misuse (GitHub Security Lab, Panther T1195.002 Sigma rule):
-#   analyze: id-token:write only. Calls Bedrock; cannot post comments.
-#   act:     pull-requests:write only. Posts to GitHub; cannot call AWS.
+#   analyze: id-token:write plus read-only GitHub scopes. Calls Bedrock; cannot post comments.
+#   act:     issues and pull-requests write, no AWS credentials. Posts to GitHub.
 
 on:
   workflow_call:
@@ -63,7 +63,7 @@ on:
     secrets:
       AWS_ROLE_ARN:
         required: true
-        description: "IAM role ARN with Bedrock invoke permission. Trust policy MUST include this repo via job_workflow_ref claim."
+        description: "IAM role ARN with Bedrock invoke permission. Its trust policy must allow this repo through the sub claim."
       KB_S3_BUCKET:
         required: false
       KB_S3_KEY:
@@ -85,10 +85,10 @@ on:
         required: false
         description: "Slack webhook URL for escalation notifications. Empty = Slack off."
 
-# Concurrency keyed on the caller's PR or issue number so different items
-# run in parallel but same-item events serialize.
+# Keyed on the PR or issue number so different items run in parallel. Comment runs get their own
+# group: GitHub keeps one pending run per group, so a comment would cancel a queued review of a push.
 concurrency:
-  group: shadow-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number || github.run_id }}
+  group: shadow-${{ github.event_name == 'issue_comment' && 'comment-' || '' }}${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -99,14 +99,17 @@ jobs:
     # at the job level — `secrets` is not in the allowed `if:` context.
     # Adopters set repo or org variable SHADOW_DISABLED=true.
     if: ${{ vars.SHADOW_DISABLED != 'true' }}
-    # Reusable workflows do NOT inherit caller permissions — declare the
-    # minimum each job needs. analyze needs pull-requests:read to fetch
-    # existing PR review comments (so re-runs don't re-raise addressed
-    # issues), and id-token:write to assume the AWS role via OIDC.
+    # Reusable workflows do NOT inherit caller permissions: declare the minimum each job needs.
+    # The read scopes let private repos fetch comments, runs (rate limit) and CI status;
+    # id-token:write assumes the AWS role via OIDC. The caller must grant at least these.
     permissions:
+      actions: read
+      checks: read
       contents: read
       id-token: write
+      issues: read
       pull-requests: read
+      statuses: read
     steps:
       - name: Checkout caller repo (base branch — secure by design)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -126,13 +129,17 @@ jobs:
           path: shadow-bot-runtime
           persist-credentials: false
 
+      # The analyze tools search the workspace; Shadow's own code must not show up as the adopter's.
+      - name: Move Shadow out of the workspace
+        run: mv shadow-bot-runtime "$RUNNER_TEMP/shadow-bot-runtime"
+
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r shadow-bot-runtime/requirements.txt
+        run: pip install -r "$RUNNER_TEMP/shadow-bot-runtime/requirements.txt"
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
@@ -166,6 +173,7 @@ jobs:
           BOT_INVESTIGATOR_MAX_TOOL_CALLS: ${{ inputs.investigator_max_tool_calls }}
           BOT_CRITIC_MAX_TOOL_CALLS: ${{ inputs.critic_max_tool_calls }}
           BOT_REQUIRE_GUARDRAIL: ${{ inputs.require_guardrail }}
+          BOT_BLOCKED_URL_HOSTS: ${{ vars.SHADOW_BLOCKED_URL_HOSTS }}
           # Bring-your-own prompts (opt-in): each SM_*_PROMPT names a Secrets
           # Manager secret the engine fetches in place of its bundled default.
           # The guard yields '' when the prefix is unset (empty = use bundled).
@@ -189,7 +197,7 @@ jobs:
           # resolves correctly (the repo we're reviewing, not the bot itself).
           SHADOW_REPO_ROOT: ${{ github.workspace }}
         run: |
-          cd shadow-bot-runtime
+          cd "$RUNNER_TEMP/shadow-bot-runtime"
           PYTHONPATH=src/scripts python -m shadow.main analyze
         working-directory: ${{ github.workspace }}
 
@@ -223,13 +231,17 @@ jobs:
           path: shadow-bot-runtime
           persist-credentials: false
 
+      # The analyze tools search the workspace; Shadow's own code must not show up as the adopter's.
+      - name: Move Shadow out of the workspace
+        run: mv shadow-bot-runtime "$RUNNER_TEMP/shadow-bot-runtime"
+
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r shadow-bot-runtime/requirements.txt
+        run: pip install -r "$RUNNER_TEMP/shadow-bot-runtime/requirements.txt"
 
       - name: Download analyze artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -254,6 +266,7 @@ jobs:
           GUARDRAIL_ID: ${{ secrets.GUARDRAIL_ID }}
           GUARDRAIL_VERSION: ${{ secrets.GUARDRAIL_VERSION }}
           BOT_REQUIRE_GUARDRAIL: ${{ inputs.require_guardrail }}
+          BOT_BLOCKED_URL_HOSTS: ${{ vars.SHADOW_BLOCKED_URL_HOSTS }}
         run: |
-          cd shadow-bot-runtime
+          cd "$RUNNER_TEMP/shadow-bot-runtime"
           PYTHONPATH=src/scripts python -m shadow.main act

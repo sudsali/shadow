@@ -1,6 +1,4 @@
-"""Cost computation. Feeds the Shadow/CostPerPR CloudWatch metric (cost
-data is observability, not part of the posted comment body). Bedrock list
-prices change periodically; bench the math against the table in main.py."""
+"""Cost computation for the Shadow/CostPerPR CloudWatch metric, checked against the pricing table in main.py."""
 import pytest
 
 from shadow.main import (
@@ -57,13 +55,12 @@ def test_haiku_pricing_5x_cheaper_than_opus():
 
 
 def test_cache_reads_are_one_tenth_input_price():
-    """Anthropic via Bedrock: cache reads bill at 0.1× input price."""
+    """Cache reads bill at 0.1x the input price."""
     stage = {
         "skipped": False, "model_id": "us.anthropic.claude-opus-4-7",
         "input_tokens": 0, "output_tokens": 0,
         "cache_read_tokens": 1_000_000, "cache_write_tokens": 0,
     }
-    # 1M cache_read at Opus = 1M * $5 * 0.1 = $0.50
     assert _stage_cost(stage) == 0.50
 
 
@@ -73,14 +70,11 @@ def test_cache_writes_are_one_point_two_five_input_price():
         "input_tokens": 0, "output_tokens": 0,
         "cache_read_tokens": 0, "cache_write_tokens": 1_000_000,
     }
-    # 1M cache_write at Opus = 1M * $5 * 1.25 = $6.25
     assert _stage_cost(stage) == 6.25
 
 
 def test_unknown_model_falls_back_to_opus_pricing():
-    """Adopter who overrides BEDROCK_MODEL_ID to something unrecognized still
-    gets a cost number — pricing table fallback to the default model (Opus,
-    $5/1M input)."""
+    """An unrecognized BEDROCK_MODEL_ID still gets a cost, priced as the default model (Opus, $5/1M input)."""
     stage = {
         "skipped": False, "model_id": "anthropic.claude-9000-not-yet",
         "input_tokens": 1_000_000, "output_tokens": 0,
@@ -120,18 +114,13 @@ def test_compute_cost_usd_aggregates_three_stages():
 
 
 def test_pricing_table_covers_default_model():
-    """If the bot ships with a new default model, the pricing table must
-    keep up. Pull the actual default from `shadow.config` rather than
-    hardcoding the literal — otherwise this test devolves into asserting
-    the dict's own key, which is tautological."""
+    """The pricing table covers the default model; the id comes from shadow.config so the test is not tautological."""
     from shadow.config import _DEFAULT_MODEL
     assert _DEFAULT_MODEL in _MODEL_PRICING_PER_M_TOKENS
 
 
 def test_pricing_table_covers_haiku_reporter():
-    """Reporter typically runs on Haiku for cost; keep that key alive in
-    the pricing table so cost rollups don't silently fall back to Opus
-    pricing for Haiku-routed tokens."""
+    """The pricing table keeps a Haiku key so Haiku tokens are not priced as Opus."""
     assert "us.anthropic.claude-haiku-4-5-20251001-v1:0" in _MODEL_PRICING_PER_M_TOKENS
 
 

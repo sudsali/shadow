@@ -15,19 +15,13 @@ class SlackClient:
         self._repo = getattr(cfg, "repo", "")
 
     def send_escalation(self, number, title, url, labels):
-        """Post an escalation to Slack. Returns True when delivery succeeded
-        OR was intentionally skipped (Slack disabled / dry-run), False when a
-        configured delivery failed (non-200 or transport error). The caller
-        uses the bool to emit a delivery-failure metric; a skip is not a
-        failure, so those return True to avoid false alarms."""
+        """Return False only when a configured delivery failed; a disabled or dry-run skip returns True."""
         if not self._enabled:
             return True
         if self._dry_run:
             logger.info(f"[DRY RUN] Slack escalation for #{number}")
             return True
-        # Title is attacker-controllable; redact secret patterns before
-        # piping to a Slack channel that may have longer retention than
-        # the eventual GitHub deletion.
+        # Title is attacker-controlled, and Slack may retain it after the GitHub copy is deleted.
         scrubbed = sanitize(title)
         safe_source = scrubbed if scrubbed is not None else "[redacted by Shadow]"
         safe_title = (
@@ -45,9 +39,7 @@ class SlackClient:
         return self._send({"text": text})
 
     def _send(self, payload):
-        """POST the payload to the webhook. Returns True on HTTP 200, False
-        otherwise. Best-effort: never raises so a Slack outage can't fail the
-        run (the primary escalation is the GitHub label+comment)."""
+        """Return True on HTTP 200, else False; never raises so a Slack outage cannot fail the run."""
         try:
             resp = requests.post(self._webhook, json=payload, timeout=10)
             if resp.status_code != 200:
@@ -55,11 +47,6 @@ class SlackClient:
                 return False
             return True
         except Exception as e:
-            # Log ONLY the exception type, never str(e): requests embeds the
-            # full request URL in transport-error messages, and the webhook's
-            # /services/T.../B.../<token> path IS the bearer credential. GH
-            # Actions masks the registered secret, but self-hosted runners and
-            # plain-var configs would otherwise leak the token to logs. Mirrors
-            # cloudwatch.py, which logs type(e).__name__ for the same reason.
+            # Type only: str(e) embeds the webhook URL, whose path is the bearer credential.
             logger.error("Slack delivery failed: %s", type(e).__name__)
             return False

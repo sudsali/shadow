@@ -1,9 +1,4 @@
-"""find_tests_for + _infer_test_dir against real filesystem fixtures.
-
-Each language's convention is captured separately so a regression in
-multi-language support shows up as a specific failure rather than a vague
-"no tests found" report.
-"""
+"""find_tests_for and _infer_test_dir against real filesystem fixtures, one test per language convention."""
 import os
 import tempfile
 from pathlib import Path
@@ -38,7 +33,6 @@ def test_infer_returns_none_when_nothing_exists():
 
 
 def test_infer_rejects_absolute_configured_path():
-    # /etc resolves outside the repo root → falls through to defaults.
     with tempfile.TemporaryDirectory() as tmp:
         assert _infer_test_dir(tmp, "src", configured_test_dir="/etc") is None
 
@@ -83,8 +77,7 @@ def test_no_matches_returns_message():
 
 
 def test_empty_default_ext_does_not_crash():
-    # Empty default_ext: `name[:-0]` is "" (Python slice quirk); the
-    # identifier-shape check must not strip when ext is empty.
+    # `name[:-0]` is "", so an empty ext must not be stripped.
     with tempfile.TemporaryDirectory() as tmp:
         os.makedirs(os.path.join(tmp, "tests"))
         out = find_tests_for("Foo", tmp, "src", "")

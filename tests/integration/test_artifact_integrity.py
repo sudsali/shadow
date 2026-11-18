@@ -1,7 +1,4 @@
-"""Artifact integrity stamp binds the artifact to (repo, run_id, pr_number).
-Replay or tamper between analyze and act jobs is detected. RUN_ATTEMPT is
-intentionally excluded so `gh run rerun --failed-only` (act-only retry)
-still verifies against the artifact analyze stamped at attempt N."""
+"""The integrity stamp binds the artifact to (repo, run_id, pr_number); RUN_ATTEMPT is excluded so an act-only rerun still verifies."""
 import pytest
 
 
@@ -84,9 +81,7 @@ def test_run_binding_changes_with_pr_number(monkeypatch):
 
 
 def test_run_attempt_does_not_affect_binding(monkeypatch):
-    """gh run rerun --failed-only bumps RUN_ATTEMPT but leaves the artifact
-    from analyze attempt N. Binding must be RUN_ATTEMPT-independent so
-    act-only retries still verify."""
+    """The binding ignores RUN_ATTEMPT so `gh run rerun --failed-only` still verifies."""
     m = _import()
     binding_a = m._compute_run_binding()
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "99")
@@ -95,10 +90,7 @@ def test_run_attempt_does_not_affect_binding(monkeypatch):
 
 
 def test_run_binding_survives_analyze_to_act_handoff(monkeypatch):
-    """analyze and act run as separate workflow jobs — GITHUB_JOB differs
-    between them. Including GITHUB_JOB in the binding would make act
-    reject every artifact analyze stamps. The binding must be stable
-    across the two jobs of one run."""
+    """GITHUB_JOB differs between the analyze and act jobs, so the binding must not include it."""
     m = _import()
     monkeypatch.setenv("GITHUB_JOB", "analyze")
     data = {"action": "RESPOND", "response": "hello"}
@@ -109,9 +101,7 @@ def test_run_binding_survives_analyze_to_act_handoff(monkeypatch):
 
 
 def test_double_stamp_is_idempotent_on_payload():
-    """Re-stamping a dict that already carries _integrity must produce a
-    verifiable artifact — _stamp_artifact strips the prior block before
-    hashing so sign and verify stay symmetric."""
+    """Re-stamping a dict that already carries _integrity yields a verifiable artifact."""
     m = _import()
     data = {"action": "RESPOND", "response": "hello"}
     m._stamp_artifact(data)
@@ -124,8 +114,7 @@ def test_double_stamp_is_idempotent_on_payload():
 
 
 def test_verify_handles_unserializable_payload_gracefully():
-    """A future caller that injects a non-JSON-serializable value must not
-    crash _verify; instead, fail-closed with a reason."""
+    """A non-JSON-serializable value fails closed with a reason instead of crashing _verify."""
     m = _import()
     data = {"action": "RESPOND", "_integrity": {
         "schema_version": 1,
@@ -133,7 +122,6 @@ def test_verify_handles_unserializable_payload_gracefully():
         "run_binding_sha256": "0" * 64,
         "stamp": "0" * 64,
     }}
-    # set() is not JSON-serializable
     data["bad_field"] = {1, 2, 3}
     ok, reason = m._verify_artifact_integrity(data)
     assert not ok

@@ -1,10 +1,10 @@
 # Shadow
 
-**An adversarial code-review bot for OSS maintainers, on AWS Bedrock.**
+**An adversarial AI repository maintainer for OSS projects, on AWS Bedrock.**
 
 You maintain a public repo. PRs land faster than you can read them. Issues pile up. Existing AI bots make it worse — they post every plausible finding from one LLM pass and you learn to scroll past them.
 
-Shadow runs a **second agent that has to disprove the first** before anything reaches your repo. One calibrated comment per PR — not a thread of false positives.
+Shadow runs a **second agent that has to disprove the first** before anything reaches your repo. One review per PR, not a thread of false positives.
 
 - ✅ Reviews PRs with inline comments + a refutation trail you can audit
 - ✅ Triages new issues (responds, escalates, or closes)
@@ -12,7 +12,6 @@ Shadow runs a **second agent that has to disprove the first** before anything re
 - ✅ Optional Slack ping on every escalation
 - ✅ Runs in **your** AWS account — no third-party SaaS, no data leaving your perimeter
 - ✅ Mean ~$0.61/PR across 9 OSS PRs in 3 languages ([bench](bench/RESULTS.md))
-- ✅ Caught a real bug [CodeRabbit missed on AutoGPT](bench/HEAD_TO_HEAD.md) — same diff, same PR
 
 Apache 2.0. Five lines of YAML to install. No fork required.
 
@@ -100,10 +99,13 @@ on:
         type: boolean
         default: true
 permissions:
+  actions: read
+  checks: read
   contents: read
   id-token: write
   pull-requests: write
   issues: write
+  statuses: read
 jobs:
   shadow:
     uses: sudsali/shadow/.github/workflows/shadow-review.yml@v1.10
@@ -130,7 +132,7 @@ codebase:
 
 | Stack output | Repo secret | Required? |
 |---|---|---|
-| `ShadowRoleArn` (`arn:aws:iam::...:role/shadow-bot-ci`) | `AWS_ROLE_ARN` | Always |
+| `ShadowRoleArn` (`arn:aws:iam::...:role/shadow-bot-ci-<GitHubOrg>`) | `AWS_ROLE_ARN` | Always |
 | `GuardrailId` | `GUARDRAIL_ID` | Production runs (default `ProvisionGuardrail=true`) |
 | `GuardrailVersion` | `GUARDRAIL_VERSION` | Production runs |
 | `MetricsRoleArn` | `AWS_METRICS_ROLE_ARN` | Only with [auto-approval](#auto-approval) enabled |
@@ -145,7 +147,7 @@ Or reopen an issue, or comment on a tracked issue. Shadow runs.
 > ```sh
 > git clone https://github.com/sudsali/shadow && cd shadow
 > pip install -r requirements.txt
-> python -m shadow.doctor --role-arn $AWS_ROLE_ARN --region us-east-1
+> PYTHONPATH=src/scripts python -m shadow.doctor --role-arn $AWS_ROLE_ARN --region us-east-1
 > ```
 > The doctor validates the role ARN shape, calls Bedrock with a 1-token Converse to confirm model access, parses your `.shadow.yml` (point `--repo-root` at it if you run doctor from a different directory), and verifies prompts load. Each failure prints a fix link.
 
@@ -153,7 +155,7 @@ Or reopen an issue, or comment on a tracked issue. Shadow runs.
 
 ## What it costs
 
-**~$0.61/PR mean** across the [9-PR bench corpus](bench/RESULTS.md), with most PRs landing between $0.23 and $1.11. The deliberately-large head-to-head PR against CodeRabbit on AutoGPT runs ~$4.79 — large-diff PRs are where the Critic does its most expensive work re-deriving findings independently.
+**~$0.61/PR mean** across the [9-PR bench corpus](bench/RESULTS.md), with most PRs landing between $0.23 and $1.11.
 
 That's higher than single-call review bots in the $0.05–$0.30 range. The cost buys verification: the Critic's job is to **overturn false positives so you don't pay attention to noise**. The calculus most adopters land on is "is N false positives more expensive than a dollar?"
 
@@ -163,7 +165,7 @@ You pay the bill — Bedrock is invoked from your AWS account on your credential
 
 | Lever | Effect | Trade-off |
 |---|---|---|
-| `BOT_INVESTIGATOR_MAX_TOOL_CALLS=5` + `BOT_CRITIC_MAX_TOOL_CALLS=4` | ~50% cost cut | Quality cost on complex PRs |
+| `investigator_max_tool_calls: "5"` + `critic_max_tool_calls: "4"` (`with:` inputs) | ~50% cost cut | Quality cost on complex PRs |
 | Override `BEDROCK_MODEL_ID` to Haiku 4.5 across all stages | ~80% cost cut | Quality cost — bench before adopting |
 | `paths-ignore: ['**/*.md', 'docs/**', '.github/**']` in caller workflow | Zero cost on docs PRs | Docs PRs unreviewed |
 | Run only on labelled PRs: `if: contains(github.event.pull_request.labels.*.name, 'needs-shadow')` | Linear with label use | Maintainer must label |
@@ -214,18 +216,20 @@ models:
   #                                          # Must support structured output (Haiku 4.5 / Sonnet 4.6).
 ```
 
-### Env vars (set in your caller workflow's `env:` block)
+### Engine env vars
+
+GitHub doesn't pass a caller's `env:` block to a reusable workflow. Under `shadow-review.yml`, only the `with:` inputs, secrets and repo variables shown above reach the engine; the matching `.shadow.yml` key works where one exists. The rest of this table applies when you run the engine yourself.
 
 | Env var | Default | Purpose |
 |---|---|---|
 | `BOT_AGENT_PIPELINE` | `1` | Set `0`/`false`/`no`/`off` to disable PR review (PR events ESCALATE with `pipeline_disabled`). **Issue/issue_comment events still run** — use `SHADOW_DISABLED=true` for a fleet-wide kill-switch. |
-| `BOT_INVESTIGATOR_MAX_TOOL_CALLS` | `10` | Investigator tool budget. Lower = cheaper, less depth. |
-| `BOT_CRITIC_MAX_TOOL_CALLS` | `8` | Critic tool budget. |
+| `BOT_INVESTIGATOR_MAX_TOOL_CALLS` | `50` (the workflow passes `10`) | Investigator tool budget. Lower = cheaper, less depth. |
+| `BOT_CRITIC_MAX_TOOL_CALLS` | `30` (the workflow passes `8`) | Critic tool budget. |
 | `BOT_INVESTIGATOR_MAX_TURNS` | `15` | Hard cap on Investigator agent loop turns. |
 | `BOT_CRITIC_MAX_TURNS` | `10` | Hard cap on Critic agent loop turns. |
 | `BOT_AGENT_MAX_DIFF_CHARS` | `200000` | Per-agent diff truncation limit. |
 | `BOT_PIPELINE_WALL_CLOCK_S` | `480` (`780` under the maintainer profile) | Total agent-pipeline wall-clock budget. Per-file loops stop starting when less than 240s remains, so the Critic and Reporter still run. |
-| `BOT_REVIEW_PROFILE` | `precise` | `precise` or `maintainer` (also `.shadow.yml` `review.profile`). The maintainer profile swaps the Critic, Critic commit and Reporter prompts. With bring-your-own prompts it reads `<name>-maintainer-prompt` secrets for those stages (for example `my-bot/pr-critic-maintainer-prompt`) and otherwise uses the bundled maintainer prompts, never your base secrets for those stages. |
+| `BOT_REVIEW_PROFILE` | `precise` | `precise` or `maintainer` (also `.shadow.yml` `review.profile`). The maintainer profile swaps the Critic, Critic commit and Reporter prompts. With bring-your-own prompts it reads `<name>-maintainer-prompt` secrets for those stages (for example `my-bot/pr-critic-maintainer-prompt`), never your base secrets for those stages. If you set a prompt prefix (`SM_*`) and the maintainer secret for the Critic or Reporter is missing, the review escalates instead of running the bundled prompt; with no prefix set it uses the bundled maintainer prompts. |
 | `BOT_PER_FILE_MAX_FILES` | `12` | Maintainer profile: the most files that get their own Investigator loop (the largest diffs first). |
 | `BOT_REPORTER_MIN_REMAINING_S` | `60` | Reporter is pre-empted if less than this remains. |
 | `BOT_MAX_DIFF_FOR_REVIEW_CHARS` | `100000` | Pre-flight diff cap. Diff above this → ESCALATE before any Bedrock call. |
@@ -234,16 +238,17 @@ models:
 | `BOT_ALLOWED_LABELS` | `bug,enhancement,question,documentation,help-wanted` | Comma-separated allowlist of labels issue-triage may apply (also settable as a list under `.shadow.yml` `bot.allowed_labels`). Model-proposed labels outside the set are dropped. Empty/garbage falls back to the default. |
 | `BOT_ESCALATE_BUG_REPORTS` | `true` | When an issue answer carries the `bug` label, post it as an escalation (escalate label + Slack) instead of a plain reply, so a reported bug always reaches a maintainer. Also `.shadow.yml` `bot.escalate_bug_reports`. |
 | `BOT_MAX_REPLIES` | `2` | Followup-reply cap per (issue, PR). Capped at `100`; negative falls back to default. |
-| `BOT_GITHUB_ACTOR` | `github-actions[bot]` | GitHub login Shadow's comments appear under. **Set this to a unique value** if your repo has other workflows that also post as `github-actions[bot]` (e.g., PR-overlap detectors, claim-checkers). Otherwise Shadow's `already_commented` dedup matches their comments and silently SKIPs every PR. |
+| `BOT_GITHUB_ACTOR` | `github-actions[bot]` | Login Shadow's own comments appear under (also `.shadow.yml` `bot.github_actor`). Change it only if Shadow posts with a custom GitHub App token. With the default `github.token` comments always appear as `github-actions[bot]`, and any other value makes Shadow miss its own comments, which turns off the reply cap. |
 | `BOT_REQUIRE_GUARDRAIL` | `true` | Production runs (`DRY_RUN=false`) refuse to start when `GUARDRAIL_ID` is unset — Shadow won't run without prompt-injection defense. On the reusable workflow, drive this via the `require_guardrail` **input** (`with: require_guardrail: 'false'`) — accepts `0`/`false`/`no`/`off`. `DRY_RUN=true` bypasses the gate regardless. |
+| `BOT_BLOCKED_URL_HOSTS` | unset | Host suffixes, comma or space separated (for example `.corp.example.com`), whose links the output filter blocks, so an internal link never reaches a public reply. Up to 20 entries. On the reusable workflow, set the repo or org variable `SHADOW_BLOCKED_URL_HOSTS`. |
 | `DRY_RUN` | `false` | When `true`, Shadow writes the artifact but doesn't post comments. Bypasses the `BOT_REQUIRE_GUARDRAIL` gate. |
 | `BEDROCK_MODEL_ID` | `us.anthropic.claude-opus-4-8` | Investigator model. |
 | `BEDROCK_REPORTER_MODEL_ID` | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | Reporter model. Default is Haiku because Bedrock's `outputConfig.textFormat` is Haiku-only over Converse today; Opus 4.7/4.8 reject it. |
 | `BEDROCK_CRITIC_MODEL_ID` | falls back to `BEDROCK_MODEL_ID` | Critic model. |
 | `BEDROCK_ISSUE_MODEL_ID` | falls back to `BEDROCK_REPORTER_MODEL_ID` | Issue/followup answer model. Decoupled from the PR Reporter so you can answer issues on a stronger model while keeping PR-review JSON formatting cheap. **Must support structured output** — Haiku 4.5 or Sonnet 4.6 (Opus 4.7/4.8 and Sonnet 5 reject it). |
-| `GUARDRAIL_ID` / `GUARDRAIL_VERSION` | unset | Bedrock Guardrail ID + version. **The CFN Launch Stack provisions one by default**; copy the `GuardrailId`/`GuardrailVersion` outputs into these repo secrets after stack deploy. **Required for production runs** — with `require_guardrail` defaulting to `true`, a `DRY_RUN=false` run refuses to start when these are unset (pass `require_guardrail: 'false'` under `with:` to opt out). When set, the guardrail wraps every Converse call as a server-side prompt-injection scanner on top of the local sanitizer + prompt constraints. |
+| `GUARDRAIL_ID` / `GUARDRAIL_VERSION` | unset | Bedrock Guardrail ID + version. **The CFN Launch Stack provisions one by default**; copy the `GuardrailId`/`GuardrailVersion` outputs into these repo secrets after stack deploy. A later stack update that edits the guardrail does not publish a new version: create one and update `GUARDRAIL_VERSION`. **Required for production runs** — with `require_guardrail` defaulting to `true`, a `DRY_RUN=false` run refuses to start when these are unset (pass `require_guardrail: 'false'` under `with:` to opt out). When set, the guardrail scans each PR or issue title and body as untrusted input and filters model output on every Converse call, on top of the local sanitizer and prompt constraints. The diff, tool results and later turns go in plain text blocks and are not scanned by it. |
 | `KB_S3_BUCKET` / `KB_S3_KEY` | unset | Optional S3-hosted knowledge base appended to the Investigator's system prompt. Useful for project-specific conventions. The IAM role needs `s3:GetObject` on that bucket; CFN doesn't grant this — extend the role yourself. |
-| `SLACK_WEBHOOK_URL` | unset | Slack channel webhook for escalation pings. Set to a [Slack incoming webhook URL](https://api.slack.com/messaging/webhooks); the bot posts a one-line summary to that channel on every ESCALATE. |
+| `SLACK_WEBHOOK_URL` | unset | Slack channel webhook for escalation pings. Set to a [Slack incoming webhook URL](https://api.slack.com/messaging/webhooks); the bot posts a one-line summary to that channel on every ESCALATE. The URL must start with `https://hooks.slack.com/services/`; any other value turns Slack off and logs a warning in the act job. |
 | `SHADOW_DISABLED` | unset | Set as a repo or org **variable** (Settings → Variables, NOT Secrets) to fleet-wide-disable. |
 | `SHADOW_VERIFY_ARTIFACT` | `true` | Verifies analyze→act artifact integrity. Set `false` only for combined-job flows. |
 | `SHADOW_CLOUDWATCH_DISABLED` | `false` | Disables CloudWatch metric emission. |
@@ -298,16 +303,21 @@ The button opens AWS Console with [`infrastructure/shadow-iam-stack.yaml`](infra
 
 | Parameter | What to enter |
 |---|---|
-| **GitHubOrg** | Your GitHub org or username |
+| **GitHubOrg** | Your GitHub org or username. The role, guardrail, budget and alarm-topic names carry it, so deploy one stack per org in an AWS account. |
 | **GitHubRepo** | Repo name. No default — pick one. Pass `*` only if you've audited every repo in the org. |
 | **ShadowSourceRepo** | `sudsali/shadow` (default) — or your fork's `owner/repo` if you maintain a hardened private copy |
-| **ShadowWorkflowRef** | `*` for quick start, a `refs/tags/v1.x` release tag (e.g. `refs/tags/v1.8`), or a 40-char SHA to pin trust to one audited revision |
-| **BedrockRegion** | Where Bedrock will be invoked. `us-east-1` / `us-west-2` / `us-east-2` are the validated combinations; other regions work if both Opus 4.8 and Haiku 4.5 are available there ([model-region matrix](https://docs.aws.amazon.com/bedrock/latest/userguide/models-regions.html)). The region you pick here must match where you enable model access in the next step. |
+| **ShadowWorkflowRef** | Required. A release tag (e.g. `refs/tags/v1.10`) or a 40-char SHA, to pin trust to one audited revision. Wildcards are rejected, so a stack created with `*` needs a tag or SHA on its next update. The pin covers the workflow file only, so set `shadow_ref` in the caller to the same ref: the engine code is checked out from it |
+| **BedrockRegion** | Where Bedrock will be invoked. The template accepts `us-east-1`, `us-west-2` and `us-east-2`, because the default models run through the `us.` cross-region inference profiles. The region you pick here must match where you enable model access in the next step. |
 | **ExistingOidcProviderArn** | Leave blank if your account has no GitHub OIDC provider yet. **If your account already uses GitHub Actions OIDC, paste the existing provider ARN** (`aws iam list-open-id-connect-providers`). Leaving blank when one exists fails with `EntityAlreadyExists`. |
 | **MonthlyBudgetLimit** + **BudgetEmailAddress** | Optional. `MonthlyBudgetLimit > 0` + an email enables an AWS Budget emailing at 80% / 100% of the cap (`0` skips the Budget). **Supplying `BudgetEmailAddress` also provisions the behavioral-anomaly alarms** (see [Cost protection](#cost-protection)) regardless of the limit; blank skips them. Confirm the SNS subscription email or alerts won't arrive. |
 | **EscalationSpikeThreshold** / **InvocationSpikeThreshold** | Fleet-wide per-hour alarm thresholds (defaults `25` / `100`). Only used when `BudgetEmailAddress` is set. Raise them above your normal hourly volume to avoid false pages. |
 | **ApprovalSpikeThreshold** / **HighRiskApprovalThreshold** | Auto-approval alarm thresholds (defaults `5` / `0`). Only relevant with auto-approval enabled (see [Auto-approval](#auto-approval)). `HighRiskApprovalThreshold: 0` pages on the first auto-approval of a first-time contributor or large diff; raise it if you get many such PRs. |
 | **ProvisionGuardrail** | Default `true`. Provisions a Bedrock Guardrail with prompt-attack defense + PII blocks (see [Security model](#security-model)). Set to `false` only if you maintain a custom guardrail and want to point Shadow at it via the `GUARDRAIL_ID`/`GUARDRAIL_VERSION` secrets. |
+| **KnowledgeBaseBucketName** | Optional. Creates the knowledge-base bucket with public access blocked, SSE-S3 encryption, versioning, TLS-only access and server access logs to `<name>-logs`, and gives the role read access. To bring an existing bucket under the stack, import it into the stack. Blank creates nothing. |
+| **KnowledgeBaseWriterRef** | Optional, needs the bucket. The ref of your own `update-kb.yml` workflow (for example `refs/heads/main`). The stack then creates a separate `KnowledgeBaseWriterRoleArn` role that only that workflow can assume and that can only put objects into the bucket. Use it as its own secret in `update-kb.yml` so the bot role stays read-only. |
+| **PromptSecretPrefix** | Optional. Lets the role read Secrets Manager secrets under `<prefix>/*` in the stack's region and nothing else. |
+
+Before a caller moves to a new Shadow tag or SHA, update **ShadowWorkflowRef** to that ref first: the trust policy accepts exactly the ref it names, so a caller on any other ref fails closed.
 
 The stack creates the OIDC provider (if needed), an IAM role with the canonical `job_workflow_ref`-pinned trust policy, a Bedrock-invoke permission scoped to Anthropic models only, AND (by default) a Bedrock Guardrail with prompt-attack + PII filters. After deploy, copy these outputs into repo secrets:
 
@@ -322,7 +332,7 @@ You still need to **enable Bedrock model access** (the stack can't do this for y
 After the stack is up:
 
 ```sh
-python -m shadow.doctor --role-arn $ARN --region $REGION
+PYTHONPATH=src/scripts python -m shadow.doctor --role-arn $ARN --region $REGION
 ```
 
 > **Deploy in your Bedrock region.** The button opens CloudFormation in `us-east-1`; if your `BedrockRegion`/`aws_region` is elsewhere, switch the console region before creating the stack. The optional anomaly alarms are regional and only see metrics emitted in their own region, so a region mismatch leaves them permanently green.
@@ -351,7 +361,7 @@ If you prefer not to run CloudFormation:
          "StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
          "StringLike": {
            "token.actions.githubusercontent.com:sub": "repo:YOUR_ORG/YOUR_REPO:*",
-           "token.actions.githubusercontent.com:job_workflow_ref": "sudsali/shadow/.github/workflows/shadow-review.yml@*"
+           "token.actions.githubusercontent.com:job_workflow_ref": "sudsali/shadow/.github/workflows/shadow-review.yml@refs/tags/v1.10"
          }
        }
      }]
@@ -359,7 +369,7 @@ If you prefer not to run CloudFormation:
    ```
    Replace `ACCT` with your account ID and `YOUR_ORG/YOUR_REPO` with your GitHub repo. **If you forked Shadow**, replace `sudsali/shadow` in `job_workflow_ref` with your fork. The two `StringLike` claims combine with **AND**: `sub` limits which repo can assume the role; `job_workflow_ref` pins to Shadow's workflow file. For monorepo installs use `repo:YOUR_ORG/*:*` only if you've audited every repo.
 
-   Permission policy. Replace `REGION` with your Bedrock region (`us-east-1`, `us-west-2`, etc.). For multi-region setups add a Statement per region — Bedrock ARNs are region-scoped. The second statement is only needed if you set a `GUARDRAIL_ID` (the default production path); scope it to your guardrail's ARN:
+   Permission policy. Replace `REGION` with your Bedrock region (`us-east-1`, `us-west-2` or `us-east-2`). The three foundation-model ARNs stay as written: a `us.` inference profile can route a call to any of those regions. The second statement is only needed if you set a `GUARDRAIL_ID` (the default production path); scope it to your guardrail's ARN:
    ```json
    {
      "Version": "2012-10-17",
@@ -368,19 +378,21 @@ If you prefer not to run CloudFormation:
          "Effect": "Allow",
          "Action": ["bedrock:InvokeModel", "bedrock:Converse", "bedrock:InvokeModelWithResponseStream"],
          "Resource": [
-           "arn:aws:bedrock:REGION::foundation-model/anthropic.*",
+           "arn:aws:bedrock:us-east-1::foundation-model/anthropic.*",
+           "arn:aws:bedrock:us-east-2::foundation-model/anthropic.*",
+           "arn:aws:bedrock:us-west-2::foundation-model/anthropic.*",
            "arn:aws:bedrock:REGION:*:inference-profile/us.anthropic.*"
          ]
        },
        {
          "Effect": "Allow",
-         "Action": "bedrock:ApplyGuardrail",
+         "Action": ["bedrock:ApplyGuardrail", "bedrock:GetGuardrail"],
          "Resource": "arn:aws:bedrock:REGION:ACCT:guardrail/YOUR_GUARDRAIL_ID"
        }
      ]
    }
    ```
-   The Launch Stack adds the `bedrock:ApplyGuardrail` statement automatically when `ProvisionGuardrail=true`; manual-setup adopters must add it themselves, or production runs hit `AccessDeniedException` on the guardrail-wrapped Converse call.
+   The Launch Stack adds the `bedrock:ApplyGuardrail` and `bedrock:GetGuardrail` (used by `shadow doctor`) statement automatically when `ProvisionGuardrail=true`; manual-setup adopters must add it themselves, or production runs hit `AccessDeniedException` on the guardrail-wrapped Converse call.
 
 4. **Set `AWS_ROLE_ARN` repo secret** to the role's ARN (e.g., `arn:aws:iam::123456789012:role/shadow-bot-ci`).
 
@@ -414,7 +426,7 @@ You're letting a bot read your repo and post on your behalf. Here's the trust bo
 Pick the trade-off:
 
 - **`@v1.8`** (numbered release tag) — a specific version, fixed by release convention (not force-moved like `v0` was). Bump it yourself when you want a newer one. **Recommended starting point** — readable and stable. Note a tag is not cryptographically immutable — it *can* be re-pointed by whoever controls the source repo — so for the strongest guarantee, pin the SHA below. Browse the [Releases page](https://github.com/sudsali/shadow/releases) for the changelog.
-- **`@<40-char SHA>`** — frozen at the exact commit you audited. Strongest supply-chain guarantee (a tag *could* in principle be re-pointed; a SHA can't). **Recommended for production.** Add a Dependabot config so SHA/tag bumps land as PRs you can review:
+- **`@<40-char SHA>`** — frozen at the exact commit you audited. Set `shadow_ref` to the same SHA: the bot's Python is checked out from `shadow_ref`, not from the `uses:` ref. Strongest supply-chain guarantee (a tag *could* in principle be re-pointed; a SHA can't). **Recommended for production.** Add a Dependabot config so SHA/tag bumps land as PRs you can review:
   ```yaml
   # .github/dependabot.yml — bumps @<SHA> and @v1.x pins as reviewable PRs
   version: 2
@@ -437,7 +449,7 @@ Every analyze run writes a `shadow_result.json` artifact, retained 7 days by Git
 - **`security_events`** — per-PR histogram of sanitizer blocks during the analyze stage. Categories like `aws_access_key`, `github_pat`, `jwt`, `ignore previous instructions` — never the matched value itself. The `by_category` list shows which categories fired and how often. (Sanitizer blocks during the act stage land in workflow logs, not the artifact.)
 - **`_integrity`** — SHA-256 of the artifact body, bound to `(repo, run_id, pr_number)`. The `act` job verifies this before posting; a replayed or tampered artifact is rejected. `RUN_ATTEMPT` is intentionally excluded so `gh run rerun --failed-only` still verifies. Set `SHADOW_VERIFY_ARTIFACT=false` to opt out (combined-job flows only).
 - **Refutation Trail in posted comments** — UPHELD findings include a collapsed `<details>` block showing the Investigator's hypothesis and the Critic's disprove attempt when either is non-empty. The disprove pattern is *auditable* because adopters can read why each surviving finding survived.
-- **CloudWatch custom metrics** — `Shadow/CostPerPR`, `Shadow/CriticOverturnRate`, `Shadow/InputTokens`, `Shadow/OutputTokens`, `Shadow/Invocations`, `Shadow/Escalations` per analyze run, plus `Shadow/Throttled` on throttled runs, and `Shadow/PostFailures` / `Shadow/SlackDeliveryFailures` from the act step. Dimensions: `Repository`, `Pipeline`, and `Reason`. Set `SHADOW_CLOUDWATCH_DISABLED=true` to opt out. CloudFormation grants `cloudwatch:PutMetricData` scoped to the `Shadow` namespace.
+- **CloudWatch custom metrics** — `Shadow/CostPerPR`, `Shadow/CriticOverturnRate`, `Shadow/InputTokens`, `Shadow/OutputTokens`, `Shadow/Invocations`, `Shadow/Escalations` per analyze run, plus `Shadow/Throttled` on throttled runs. The act job has no AWS credentials, so it emits no metrics. Dimensions: `Repository`, `Pipeline`, and `Reason`. Set `SHADOW_CLOUDWATCH_DISABLED=true` to opt out. CloudFormation grants `cloudwatch:PutMetricData` scoped to the `Shadow` namespace.
 
 ---
 
@@ -458,7 +470,7 @@ The per-PR levers (under [What it costs](#what-it-costs)) bound a single review.
 |---|---|
 | **Single repo** | Delete `.github/workflows/shadow.yml`. |
 | **Org-wide pause** | Set repo or org **variable** `SHADOW_DISABLED=true` (Settings → Secrets and variables → Actions → **Variables tab**, NOT Secrets — GitHub doesn't allow `secrets.*` in `workflow_call` job-level `if:`). Both jobs skip. Faster than deleting workflow files across many repos. |
-| **AWS cleanup** | Delete or revoke the `shadow-bot-ci` IAM role to drop the Bedrock-invoke permission. |
+| **AWS cleanup** | Delete or revoke the `shadow-bot-ci-<GitHubOrg>` IAM role to drop the Bedrock-invoke permission. |
 
 If you previously tried to set `SHADOW_DISABLED` as a Secret rather than a Variable: move it to Variables — the secret form silently never gated the workflow.
 
@@ -497,7 +509,6 @@ If you previously tried to set `SHADOW_DISABLED` as a Secret rather than a Varia
 - CloudWatch custom metrics (cost, overturn rate, tokens, invocations, escalations)
 - `.shadow.yml` config: per-stage model overrides, custom marker name, escalate label, reply/run caps
 - Multi-PR bench results across Python / Java / Go forks ([`bench/RESULTS.md`](bench/RESULTS.md))
-- Head-to-head bench vs CodeRabbit on AutoGPT ([`bench/HEAD_TO_HEAD.md`](bench/HEAD_TO_HEAD.md))
 - Issue triage (RESPOND / ESCALATE / CLOSE) + followup replies on `issue_comment`
 - Slack escalation pings (optional via `SLACK_WEBHOOK_URL`)
 
@@ -508,7 +519,6 @@ If you previously tried to set `SHADOW_DISABLED` as a Secret rather than a Varia
 
 **Under discussion** (no commitment):
 
-- Composite-action wrapper for GitHub Marketplace listing
 - Haiku-first model split for cost reduction
 - Hosted variant where Anthropic / a third party operates the AWS account, eliminating BYO-AWS setup
 - Auto-shutdown action when AWS Budget alarm fires (currently email-only)

@@ -1,20 +1,16 @@
-"""Repository-agnostic prompt resolver: bring-your-own-prompt via inline env
-text or Secrets Manager, else Shadow's bundled defaults. `_resolve_prompt`
-owns the precedence; whitespace-only content at any tier is normalized to ""
-so a pipeline-stage prompt that resolves empty fails closed (the Investigator
-emits HYPOTHESIS/STATUS markers the pipeline can't synthesize, so a silent
-fallback would mask a misconfig as a clean-PR result).
-"""
+"""Prompt resolver: inline env text, then Secrets Manager, then bundled defaults.
+Whitespace-only content resolves to "" so a misconfigured core prompt fails closed."""
 import hashlib
 import logging
 import os
 from pathlib import Path
 
+from .untrusted import UNTRUSTED_REMINDER
+
 logger = logging.getLogger("shadow")
 
 
-# Path layout: src/scripts/shadow/prompts.py → ../../../prompts. Update
-# this depth if the package is relocated.
+# src/scripts/shadow/prompts.py -> <package>/prompts; update the depth if this file moves.
 _PROMPTS_DIR = Path(__file__).resolve().parents[3] / "prompts"
 
 
@@ -49,25 +45,18 @@ def _read_from_disk(filename):
         return ""
     try:
         return p.read_text(encoding="utf-8")
-    # UnicodeDecodeError is a ValueError, not OSError — without ValueError
-    # in the except, a non-UTF-8 prompt file crashes the analyze run with
-    # an unhandled exception.
+    # UnicodeDecodeError is a ValueError, not an OSError.
     except (OSError, ValueError) as e:
         logger.error("Failed to read prompt %s: %s", p, type(e).__name__)
         return ""
 
 
-# Successful Secrets Manager fetches are memoized for the process so the
-# provenance pass doesn't re-fetch what the pipeline already loaded. Failures
-# are NOT cached: a transient error on first read must not poison later reads.
+# Only successes are cached so a transient first-read error cannot poison later reads.
 _sm_cache = {}
 
 
 def _clienterror_code(exc):
-    """Best-effort botocore error code, never raising. `exc.response` may be
-    absent, None, or a non-dict on non-ClientError exceptions; any failure to
-    extract yields "" — this runs inside a fail-closed except block where a
-    second exception would be catastrophic."""
+    """Return the botocore error code or ""; never raises, since it runs inside a fail-closed except."""
     try:
         response = getattr(exc, "response", None)
         if isinstance(response, dict):
@@ -82,11 +71,7 @@ def _clienterror_code(exc):
 
 
 def _read_from_sm(secret_name):
-    """Fetch a prompt from Secrets Manager by name. Returns "" on ANY failure
-    so the caller fails closed — a misnamed or unreachable secret must not
-    silently fall through to a different prompt; empty trips the pipeline's
-    fail-closed guard and surfaces the misconfig instead of masking it as a
-    clean-PR result."""
+    """Return the secret's prompt text, or "" on ANY failure so the caller fails closed."""
     if secret_name in _sm_cache:
         return _sm_cache[secret_name]
     try:
@@ -94,11 +79,7 @@ def _read_from_sm(secret_name):
         from botocore.config import Config as BotoConfig
         region = (os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
                   or "us-east-1")
-        # Bound the fetch. A prompt is a tiny call, but a run resolves several
-        # prompts and the provenance pass re-resolves misses, so an
-        # unresponsive-but-routable SM endpoint must not stall the run toward
-        # its wall-clock budget before failing closed. Mirrors bedrock_client's
-        # explicit timeouts — every AWS client here caps its stall.
+        # Short timeouts: a hung SM endpoint would otherwise eat the run's wall-clock budget.
         client = boto3.client(
             "secretsmanager", region_name=region,
             config=BotoConfig(
@@ -109,12 +90,7 @@ def _read_from_sm(secret_name):
         text = client.get_secret_value(
             SecretId=secret_name).get("SecretString", "") or ""
     except Exception as e:  # noqa: BLE001 — any boto/SM failure must fail closed
-        # botocore wraps AccessDenied / ResourceNotFound / wrong-region all as
-        # ClientError; surface the error CODE (not the message — that could echo
-        # secret contents) so an operator can tell a permissions miss from a
-        # missing secret without reproducing. Extract defensively: e.response
-        # may be absent or None, and Error/Code may be missing — a raise inside
-        # this handler would defeat the fail-closed guarantee.
+        # Log the error code, never the message: the message could echo secret contents.
         code = _clienterror_code(e)
         logger.error(
             "Failed to load prompt from Secrets Manager '%s': %s%s",
@@ -128,28 +104,10 @@ def _read_from_sm(secret_name):
 
 
 def _resolve_prompt(env_var, filename, sm_fallback_to_disk=False):
-    """Resolve one prompt with precedence:
-      1. <env_var>          — inline prompt TEXT (highest; pre-existing hook)
-      2. SM_<env_var>       — Secrets Manager secret NAME to fetch
-      3. prompts/<filename> — Shadow's bundled language-agnostic default
-
-    Bring-your-own-prompt if a repo supplies one; otherwise the shared default.
-    Returns (text, source_label). Keep overrides deliberate — the bundled
-    default is the single source everyone should improve, not fork per repo.
-
-    sm_fallback_to_disk: an SM miss falls back to the bundled disk prompt
-    instead of returning "". Set only for prompts that are NOT fail-closed
-    (the commit-phase nudges, whose getters guard with `or None`): when a
-    partial secret set omits them, falling back keeps the phase working rather
-    than silently disabling it. Fail-closed (core) prompts must NOT set this —
-    a missing core prompt must surface as "" so the caller escalates.
-    """
-    # Presence is decided on non-whitespace content at EVERY tier. Whitespace-
-    # only text (fat-fingered secret, clobbered file, stray inline override) is
-    # semantically empty and is normalized to "" here, so a single downstream
-    # `if not prompt` check fails closed uniformly — it must never run the
-    # reviewer with a blank system prompt (a silent wrong review). Real prompts
-    # are returned byte-for-byte so provenance hashes exactly what ran.
+    """Return (text, source): env <env_var> text, else the secret named by SM_<env_var>, else prompts/<filename>.
+    Maintainer profile: _PROFILE_FILES entries use the `...-maintainer-prompt` secret and variant file instead.
+    An SM miss returns "" unless sm_fallback_to_disk, which only non-fail-closed prompts may set."""
+    # Whitespace-only is empty at every tier; real prompts return byte-for-byte so provenance hashes what ran.
     val = os.getenv(env_var, "")
     if val.strip():
         return val, f"env:{env_var}"
@@ -160,14 +118,13 @@ def _resolve_prompt(env_var, filename, sm_fallback_to_disk=False):
         text = _read_from_sm(sm_name)
         if text.strip():
             return text, f"sm:{sm_name}"
+        if not sm_fallback_to_disk:
+            return "", f"sm:{sm_name}"
         sm_name = ""
     if sm_name:
         text = _read_from_sm(sm_name)
         if text.strip():
             return text, f"sm:{sm_name}"
-        # SM miss / empty / whitespace-only. Commit-phase prompts fall back to
-        # the bundled disk default (keeps the phase working on a partial secret
-        # set); core prompts return "" from the SM tier and fail closed loudly.
         if not sm_fallback_to_disk:
             return "", f"sm:{sm_name}"
         # fall through to disk
@@ -181,8 +138,7 @@ def _get_prompt(env_var, filename, sm_fallback_to_disk=False):
 
 
 def get_pr_investigator_prompt():
-    """Empty return must fail closed; the legacy file-review prompt lacks
-    HYPOTHESIS/STATUS markers and would mask misconfig as a clean PR."""
+    """Empty return must fail closed; a fallback prompt without HYPOTHESIS/STATUS markers would look like a clean PR."""
     return _get_prompt("PR_INVESTIGATOR_PROMPT", "pr-investigator.txt")
 
 
@@ -197,16 +153,13 @@ def get_pr_reporter_prompt():
 
 
 def get_pr_investigator_commit_prompt():
-    """Empty disables the commit phase — loop falls back to terminate-without-
-    conclusion. Not fail-closed, so an SM miss falls back to the bundled disk
-    prompt rather than silently dropping the phase."""
+    """Empty disables the commit phase, so an SM miss falls back to the bundled file."""
     return _get_prompt("PR_INVESTIGATOR_COMMIT_PROMPT",
                        "pr-investigator-commit.txt", sm_fallback_to_disk=True)
 
 
 def get_pr_critic_commit_prompt():
-    """Commit-phase nudge; same fail-open contract as the investigator commit
-    prompt — an SM miss falls back to the bundled disk default."""
+    """Commit-phase nudge; an SM miss falls back to the bundled file."""
     return _get_prompt("PR_CRITIC_COMMIT_PROMPT",
                        "pr-critic-commit.txt", sm_fallback_to_disk=True)
 
@@ -227,13 +180,7 @@ def prompt_version(template):
     return hashlib.sha256(template.encode()).hexdigest()[:8]
 
 
-# Every prompt the bot loads at runtime, captured by
-# compute_prompt_provenance() and validated by doctor. Tuples of
-# (stage, env_var, filename, sm_fallback_to_disk). Order is the published
-# artifact ordering; do not reorder. Each sm_fallback flag MUST match the
-# corresponding getter, or provenance mislabels a fell-back prompt's source.
-# The issue/followup core prompts are fail-closed (sm_fallback=False): a
-# missing secret must surface as "" (→ESCALATE), not silently run the default.
+# Order is the published artifact order; each sm_fallback flag must match its getter or provenance mislabels the source.
 _ACTIVE_PROMPTS = (
     ("investigator", "PR_INVESTIGATOR_PROMPT", "pr-investigator.txt", False),
     ("critic", "PR_CRITIC_PROMPT", "pr-critic.txt", False),
@@ -248,18 +195,10 @@ _ACTIVE_PROMPTS = (
 
 
 def compute_prompt_provenance():
-    """Return per-stage prompt fingerprints + a single rollup hash.
-
-    Adopters writing audit pipelines can verify which prompt content actually
-    ran for a given artifact. Tampering with `sudsali/shadow`'s prompt files
-    or an env-var override changes the rollup hash.
-    """
+    """Return per-stage prompt fingerprints and a rollup hash of what actually ran."""
     per_prompt = []
     rollup = hashlib.sha256()
     for stage, env_var, filename, sm_fallback in _ACTIVE_PROMPTS:
-        # Route through the same resolver the pipeline uses so the audit
-        # rollup reflects what actually ran — an SM-sourced prompt is labeled
-        # sm:<name>, not the disk fallback it would otherwise mask.
         text, source = _resolve_prompt(env_var, filename, sm_fallback)
         encoded = text.encode("utf-8")
         digest = hashlib.sha256(encoded).hexdigest()
@@ -267,17 +206,17 @@ def compute_prompt_provenance():
             "stage": stage,
             "source": source,
             "sha256": digest,
-            # Byte count, not codepoint count — matches the hashed domain
-            # so adopter audit tooling can `assert len == os.path.getsize(prompt)`.
+            # Bytes, not codepoints, to match the hashed domain.
             "len": len(encoded),
             "loaded": bool(text),
         })
-        # Bind stage to its hash so swapping prompts between stages also
-        # changes the rollup.
+        # Bind stage to its hash so swapping prompts between stages changes the rollup.
         rollup.update(stage.encode("utf-8"))
         rollup.update(b"\x00")
         rollup.update(digest.encode("ascii"))
         rollup.update(b"\x00")
+    # The reminder is appended to the PR prompts in code, so it changes what the models see without changing a template.
+    rollup.update(b"reminder\x00" + hashlib.sha256(UNTRUSTED_REMINDER.encode("utf-8")).hexdigest().encode("ascii"))
     return {
         "rollup_sha256": rollup.hexdigest(),
         "prompts": per_prompt,

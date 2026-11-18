@@ -1,8 +1,4 @@
-"""End-to-end .shadow.yml load + path sanitization.
-
-Real filesystem fixtures only — yaml's quirks (None, ints, lists) are part of
-the threat model and the bot has to fail closed on each.
-"""
+"""End-to-end .shadow.yml load and path sanitization on real filesystem fixtures; yaml quirks (None, ints, lists) must fail closed."""
 import tempfile
 from pathlib import Path
 
