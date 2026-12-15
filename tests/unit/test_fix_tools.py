@@ -207,3 +207,14 @@ def test_tool_call_log_redacts_a_secret_past_the_truncation_point():
 def test_tool_call_log_keeps_clean_args():
     from shadow.agent_loop import _summarize_args
     assert _summarize_args({"path": "src/foo.py", "start_line": 3}) == "path='src/foo.py', start_line=3"
+
+
+def test_refusal_stop_sets_error():
+    out = _run(_bedrock(_resp("I can't help with that", stop="content_filtered")))
+    assert out.error == "content_filtered"
+
+
+def test_commit_phase_refusal_is_not_marked_ran():
+    out = _run(_bedrock(_resp("I can't help", stop="content_filtered")), max_turns=0, commit="commit")
+    assert out.commit_phase_ran is False
+    assert out.error == "content_filtered"

@@ -311,3 +311,10 @@ def test_comment_list_cut_at_the_page_cap_is_a_failure_but_file_list_is_not(monk
     assert gh.get_comments(1) is None  # the newest comments are the ones cut, and guards read the last one
     monkeypatch.setattr(gh, "_get", mock.Mock(side_effect=full))
     assert len(gh.get_pr_files(1)) == 1000
+
+
+def test_reasoning_block_before_the_answer_is_skipped():
+    _, c = _guarded_client({})
+    c._client.converse = lambda **k: {"output": {"message": {"content": [
+        {"reasoningContent": {"reasoningText": {"text": "thinking"}}}, {"text": '{"a": 1}'}]}}, "usage": {}}
+    assert c.invoke_with_usage("sys", "p", json_schema={})[0] == '{"a": 1}'

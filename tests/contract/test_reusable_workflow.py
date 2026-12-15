@@ -103,6 +103,11 @@ def test_kill_switch_gates_every_job_and_the_auto_approve_example():
     assert example["jobs"]["emit"]["needs"] == "approve"
 
 
+def test_pr_review_switch_reads_the_caller_variable():
+    env = {k: v for s in _jobs()["analyze"]["steps"] for k, v in (s.get("env") or {}).items()}
+    assert env["BOT_AGENT_PIPELINE"] == "${{ vars.BOT_AGENT_PIPELINE || '1' }}"
+
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

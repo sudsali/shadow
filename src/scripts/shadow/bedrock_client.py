@@ -203,7 +203,8 @@ class BedrockClient:
                 usage.get("inputTokens"), usage.get("outputTokens"),
                 usage.get("cacheReadInputTokens"), usage.get("cacheWriteInputTokens"),
             )
-            return (output[0].get("text") or "").strip(), usage
+            # A reasoning block can precede the answer, so join every text block.
+            return "\n".join(b["text"] for b in output if b.get("text")).strip(), usage
         except (ClientError, BotoCoreError, ValueError, KeyError, ConnectionError) as e:
             self._record_failure(effective_model, e)
             return None, {}

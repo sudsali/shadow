@@ -1173,6 +1173,18 @@ def _run_agent_pipeline(*, cfg, gh, bedrock, number, title, body, html_url, item
         )
         return
 
+    # A refused or cut-off investigation with no findings must not post as a clean review.
+    # per_file_deadline already posts its partial coverage.
+    if (inv_result.error not in (None, "per_file_deadline") and not inv_result.commit_phase_ran
+            and not _has_confirmed_findings(inv_result.text)):
+        _write_artifact_pipeline(
+            **artifact_kwargs, action="ESCALATE", reason=f"investigator_incomplete: {inv_result.error}",
+            inline_comments=[], response="",
+            metrics=_finalize_metrics(metrics, inv_result, None),
+            tool_trace=inv_result.tool_trace,
+        )
+        return
+
     crit_result, pipeline_event, rep_inline_comments, reporter_metrics = (
         _run_critic_and_reporter(
             cfg=cfg, bedrock=bedrock, tool_runner=tool_runner,

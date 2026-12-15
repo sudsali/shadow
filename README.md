@@ -470,9 +470,9 @@ None of these needs Bedrock or a code change. Each takes effect on the next run.
 | Need | Action | Effect |
 |---|---|---|
 | Stop all activity | Set the repo or org **variable** `SHADOW_DISABLED=true` | Both jobs skip: no model call, no AWS session, nothing posted. Unset it to resume. |
-| Stop PR reviews, keep issues | Set `BOT_AGENT_PIPELINE=0` | A PR event posts one short hand-off comment with the `needs-human` label, and a Slack ping if one is configured (reason `pipeline_disabled`). Issue events still run. |
-| Switch model | Change the `BEDROCK_MODEL_ID`, `BEDROCK_REPORTER_MODEL_ID`, `BEDROCK_CRITIC_MODEL_ID` or `BEDROCK_ISSUE_MODEL_ID` secret | The next run uses it. Every comment footer names the model and prompt that wrote it. |
-| Roll back the engine | Set the `uses:` ref and `shadow_ref` to the previous tag or SHA | The AWS role trusts only the refs in its trust policy, so add the older ref (CloudFormation `ShadowWorkflowRef`) first. A ref the role does not trust cannot assume it, so the run never reaches the model. |
+| Stop PR reviews, keep issues | Set the repo or org **variable** `BOT_AGENT_PIPELINE=0` | A PR event posts one short hand-off comment with the `needs-human` label, and a Slack ping if one is configured (reason `pipeline_disabled`). Issue events still run. |
+| Switch model | Change `models` in `.shadow.yml`. A `BEDROCK_*_MODEL_ID` secret overrides it only if the caller forwards that secret. | The next run uses it. Every comment footer names the model and prompt that wrote it. |
+| Roll back the engine | Set the `uses:` ref and `shadow_ref` to the previous tag or SHA | The role trusts one ref (CloudFormation `ShadowWorkflowRef`), so update the stack to the older ref first and roll back every caller with it. A caller on any other ref cannot assume the role, so its run never reaches the model. |
 | Roll back a prompt | Bundled prompts roll back with the engine ref. For prompts in Secrets Manager, write the `AWSPREVIOUS` value back with `put-secret-value`. | The next run loads it. |
 | Revoke AWS access | Delete the role, as in Removing Shadow | Every run fails before the model call. |
 

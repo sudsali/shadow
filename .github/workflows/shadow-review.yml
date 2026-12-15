@@ -170,7 +170,7 @@ jobs:
           BEDROCK_ISSUE_MODEL_ID: ${{ secrets.BEDROCK_ISSUE_MODEL_ID }}
           GUARDRAIL_ID: ${{ secrets.GUARDRAIL_ID }}
           GUARDRAIL_VERSION: ${{ secrets.GUARDRAIL_VERSION }}
-          BOT_AGENT_PIPELINE: "1"
+          BOT_AGENT_PIPELINE: ${{ vars.BOT_AGENT_PIPELINE || '1' }}
           BOT_INVESTIGATOR_MAX_TOOL_CALLS: ${{ inputs.investigator_max_tool_calls }}
           BOT_CRITIC_MAX_TOOL_CALLS: ${{ inputs.critic_max_tool_calls }}
           BOT_REQUIRE_GUARDRAIL: ${{ inputs.require_guardrail }}

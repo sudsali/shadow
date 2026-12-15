@@ -138,11 +138,13 @@ def run(
             return _finalize("empty bedrock message")
         messages.append(msg)
 
-        if resp.get("stopReason") == "max_tokens":
-            logger.warning("[%s turn=%d] output cut off at max_tokens", agent_name, turn + 1)
-            return _finalize("max_tokens")
-        if resp.get("stopReason") != "tool_use":
+        stop = resp.get("stopReason")
+        if stop == "end_turn":
             return _finalize(None)
+        if stop != "tool_use":
+            # Bedrock reports a Claude refusal as content_filtered; it and max_tokens mean the turn is incomplete.
+            logger.warning("[%s turn=%d] stopped early: %s", agent_name, turn + 1, stop)
+            return _finalize(stop or "missing stopReason")
 
         tool_results = _run_tool_calls(
             msg, agent_name, turn + 1, tool_runner, caps, result, per_tool_calls,
@@ -208,9 +210,10 @@ def _run_commit_phase(bedrock_client, agent_name, system_prompt, messages,
     if msg:
         messages.append(msg)
     logger.info("[%s] commit phase emitted %d output tokens", agent_name, usage.get("outputTokens") or 0)
-    if resp.get("stopReason") == "max_tokens":
-        logger.warning("[%s] commit phase cut off at max_tokens", agent_name)
-        result.error = "max_tokens"
+    stop = resp.get("stopReason")
+    if stop not in ("end_turn", "tool_use"):
+        logger.warning("[%s] commit phase stopped early: %s", agent_name, stop)
+        result.error = stop or "missing stopReason"
     elif _extract_text(msg):
         result.commit_phase_ran = True
 

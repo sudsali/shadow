@@ -91,7 +91,7 @@ def test_findings_post_without_clean_marker(run):
 
 def test_investigator_error_sends_findings_to_the_critic(run):
     seen = {}
-    run("notes", (None, "NO_CONFIRMED_FINDINGS", []), inv_error="bedrock error", seen=seen)
+    run("ID: C1\nSTATUS: CONFIRMED", (_crit(), None, []), inv_error="bedrock error", seen=seen)
     assert seen["investigator_max_turns_reached"] is True
 
 
@@ -194,3 +194,9 @@ def test_per_file_review_sees_the_whole_diff_and_the_incremental_diff_is_capped(
     assert seen["diff"] == raw
     assert "diff truncated at 300 chars" in seen["system"] and "y" * 400 not in seen["system"]
     assert "\u202e" not in seen["system"] and "<U+202E></diff_>" in seen["system"]
+
+
+@pytest.mark.parametrize("stop", ["content_filtered", "max_tokens"])
+def test_incomplete_investigator_without_findings_escalates(run, stop):
+    art = run("No issues found.", None, inv_error=stop)
+    assert (art["action"], art["reason"]) == ("ESCALATE", f"investigator_incomplete: {stop}")
