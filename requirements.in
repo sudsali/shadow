@@ -1,5 +1,5 @@
 # Direct dependencies only. requirements.txt is compiled from this file, so edit this one and run:
 #   pip-compile --generate-hashes --strip-extras requirements.in -o requirements.txt
 requests==2.33.1
-boto3==1.42.94
+boto3==1.44.21
 PyYAML==6.0.2
