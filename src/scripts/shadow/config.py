@@ -10,9 +10,9 @@ logger = logging.getLogger("shadow")
 
 
 # Module-level so the cost test can assert the pricing table covers it.
-_DEFAULT_MODEL = "us.anthropic.claude-opus-4-8"
+_DEFAULT_MODEL = "us.anthropic.claude-opus-5-5"
 # Haiku: the Reporter only formats JSON, and the README documents this default.
-_DEFAULT_REPORTER_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+_DEFAULT_REPORTER_MODEL = "us.anthropic.claude-haiku-5-5"
 
 
 class Config:

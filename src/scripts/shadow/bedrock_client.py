@@ -1,5 +1,4 @@
 import logging
-import re
 import time
 from typing import Optional, Tuple
 
@@ -41,33 +40,6 @@ def _is_throttling_error(exc):
     except (AttributeError, TypeError):
         return False
     return code == "ThrottlingException" or code == "TooManyRequestsException"
-
-# Fast path for models that reject `temperature`; (?!\d) stops matches on `opus-4-70` or date suffixes.
-_NO_SAMPLING_PARAMS_PATTERN = re.compile(
-    r"opus-4-[7-9](?!\d)"
-    r"|opus-[5-9](?!\d)"
-    r"|sonnet-[5-9](?!\d)"
-)
-
-
-def _build_inference_config(max_tokens, temperature, model_id):
-    """Return converse() inferenceConfig, omitting temperature for models that reject it."""
-    cfg = {"maxTokens": max_tokens}
-    if model_id and _NO_SAMPLING_PARAMS_PATTERN.search(model_id):
-        return cfg
-    cfg["temperature"] = temperature
-    return cfg
-
-
-def _is_sampling_deprecated_error(exc):
-    """True if a Bedrock error rejects a sampling param. Matches message text: Bedrock has no distinct code for it."""
-    msg = str(getattr(exc, "response", "") or exc).lower()
-    rejected = ("deprecated" in msg or "not supported" in msg
-                or "unsupported" in msg or "not allowed" in msg)
-    return rejected and (
-        "temperature" in msg or "top_p" in msg or "top_k" in msg or "sampling" in msg
-    )
-
 
 class BedrockClient:
     def __init__(self, cfg):
@@ -111,23 +83,6 @@ class BedrockClient:
         )
         self._timeout_clients[bucket] = client
         return client
-
-    def _converse_with_retry(self, client, kwargs):
-        """Call converse(); if the model rejects temperature, retry once without it."""
-        try:
-            return client.converse(**kwargs)
-        except (ClientError, BotoCoreError) as e:
-            ic = kwargs.get("inferenceConfig") or {}
-            if "temperature" in ic and _is_sampling_deprecated_error(e):
-                logger.warning(
-                    "Model %s rejects sampling params; retrying without temperature "
-                    "(add its family to _NO_SAMPLING_PARAMS_PATTERN)",
-                    kwargs.get("modelId"),
-                )
-                retry = dict(kwargs)
-                retry["inferenceConfig"] = {k: v for k, v in ic.items() if k != "temperature"}
-                return client.converse(**retry)
-            raise
 
     def is_model_available(self, model_id):
         # After the cooldown one probe may pass: a failure re-opens the breaker, a success closes it.
@@ -181,16 +136,14 @@ class BedrockClient:
         return bool(self._guardrail_id)
 
     def invoke(self, system_prompt, user_prompt, max_tokens=4096,
-               temperature=0.3, json_schema=None, cache_prefix=False,
-               model_id=None):
+               json_schema=None, cache_prefix=False, model_id=None):
         """Converse call returning only the text (None on failure). The guardrail scans only the
         user message. cache_prefix adds a cachePoint after a system prompt that repeats across calls."""
-        return self.invoke_with_usage(system_prompt, user_prompt, max_tokens, temperature,
-                                      json_schema, model_id=model_id, cache_prefix=cache_prefix)[0]
+        return self.invoke_with_usage(system_prompt, user_prompt, max_tokens, json_schema,
+                                      model_id=model_id, cache_prefix=cache_prefix)[0]
 
     def invoke_with_usage(self, system_prompt, user_prompt, max_tokens=4096,
-                           temperature=0.3, json_schema=None,
-                           timeout_seconds=None, model_id=None, cache_prefix=False,
+                           json_schema=None, timeout_seconds=None, model_id=None, cache_prefix=False,
                            untrusted_text=None):
         """Like invoke() but returns (text, usage); (None, {}) on failure.
         untrusted_text, when set, is the only part sent as guardContent (cap ~25K) and must be
@@ -212,7 +165,7 @@ class BedrockClient:
             kwargs = {
                 "modelId": effective_model,
                 "messages": [{"role": "user", "content": user_content}],
-                "inferenceConfig": _build_inference_config(max_tokens, temperature, effective_model),
+                "inferenceConfig": {"maxTokens": max_tokens},
             }
             if system_prompt:
                 kwargs["system"] = [{"text": system_prompt}]
@@ -234,7 +187,7 @@ class BedrockClient:
                     "guardrailVersion": self._guardrail_version,
                 }
             client = self._client_for_timeout(timeout_seconds)
-            resp = self._converse_with_retry(client, kwargs)
+            resp = client.converse(**kwargs)
             if resp.get("stopReason") == "guardrail_intervened":
                 # The trace can carry the matched secret or PII, and Actions logs may be public.
                 logger.warning("Guardrail intervened: stopReason=guardrail_intervened")
@@ -256,7 +209,7 @@ class BedrockClient:
             return None, {}
 
     def converse_with_tools(self, system_prompt, messages, tool_specs,
-                             max_tokens=8000, temperature=0.3, model_id=None, timeout_seconds=None):
+                             max_tokens=8000, model_id=None, timeout_seconds=None):
         """One Converse turn; returns the raw response, or None on failure, guardrail or open circuit.
         Keep tool_specs set whenever history holds toolUse/toolResult blocks (Bedrock validates them),
         and keep model_id fixed within one loop (switching invalidates the cache)."""
@@ -271,7 +224,7 @@ class BedrockClient:
             kwargs = {
                 "modelId": effective_model,
                 "messages": wrapped_messages,
-                "inferenceConfig": _build_inference_config(max_tokens, temperature, effective_model),
+                "inferenceConfig": {"maxTokens": max_tokens},
             }
             if tool_specs:
                 kwargs["toolConfig"] = {"tools": tool_specs}
@@ -285,7 +238,7 @@ class BedrockClient:
                     "guardrailIdentifier": self._guardrail_id,
                     "guardrailVersion": self._guardrail_version,
                 }
-            resp = self._converse_with_retry(self._client_for_timeout(timeout_seconds), kwargs)
+            resp = self._client_for_timeout(timeout_seconds).converse(**kwargs)
             if resp.get("stopReason") == "guardrail_intervened":
                 logger.warning("Guardrail intervened on tool-use turn: stopReason=guardrail_intervened")
                 self._record_guardrail(effective_model)

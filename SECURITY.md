@@ -14,7 +14,7 @@ The bot's privileged operations are:
    inputs include the diff, codebase tree, and existing PR/issue comments.
 2. **Posting on GitHub as the workflow's bot identity** — inline review
    comments, labels, optional Slack pings.
-3. **Calling Bedrock from your AWS account** — Anthropic Opus 4.8 + Haiku 4.5
+3. **Calling Bedrock from your AWS account** — Anthropic Opus 5.5 + Haiku 5.5
    inferences, scoped to your IAM role's permissions.
 
 ### Adversaries

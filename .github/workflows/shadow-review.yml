@@ -139,7 +139,8 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r "$RUNNER_TEMP/shadow-bot-runtime/requirements.txt"
+        run: |
+          pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/shadow-bot-runtime/requirements.txt"
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
@@ -241,7 +242,8 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r "$RUNNER_TEMP/shadow-bot-runtime/requirements.txt"
+        run: |
+          pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/shadow-bot-runtime/requirements.txt"
 
       - name: Download analyze artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0

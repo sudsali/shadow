@@ -20,7 +20,7 @@ jobs:
 
       - name: Install runtime + test dependencies
         run: |
-          pip install -r requirements.txt
+          pip install --require-hashes --only-binary=:all: -r requirements.txt
           pip install pytest
 
       - name: Run unit + integration + contract + replay-bench tests

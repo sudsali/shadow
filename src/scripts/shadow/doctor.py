@@ -108,7 +108,6 @@ def _check_bedrock_access(args, result):
         result.failed("boto3 missing — see prior FAIL.")
         return
     # Real Converse call: ListInferenceProfiles passes even without per-account model access.
-    from .bedrock_client import _build_inference_config
     from . import shadow_config
     from .config import _DEFAULT_MODEL, _DEFAULT_REPORTER_MODEL, _scrub_model_id
     # Resolve models exactly as Config does (env > .shadow.yml > default) so overrides are probed.
@@ -139,9 +138,7 @@ def _check_bedrock_access(args, result):
     failures = []
     for label, model_id, needs_struct in needed:
         try:
-            # Reachability only: runtime retries a model that rejects temperature, so the probe sends none.
-            inference = _build_inference_config(16, 0.0, model_id)
-            inference.pop("temperature", None)
+            inference = {"maxTokens": 16}
             kwargs = {
                 "modelId": model_id,
                 "messages": [{"role": "user", "content": [{"text": "hi"}]}],

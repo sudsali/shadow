@@ -101,3 +101,23 @@ def test_kill_switch_gates_every_job_and_the_auto_approve_example():
     example = yaml.safe_load((WORKFLOW.parents[2] / "examples/auto-approve.yml").read_text())
     assert example["jobs"]["approve"]["if"].startswith("vars.SHADOW_DISABLED != 'true' && ")
     assert example["jobs"]["emit"]["needs"] == "approve"
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_every_runtime_install_checks_hashes():
+    for wf in (WORKFLOW, ROOT / ".github/workflows/ci.yml"):
+        runs = [s.get("run", "") for job in yaml.safe_load(wf.read_text())["jobs"].values() for s in job.get("steps", [])]
+        installs = [line for r in runs for line in r.splitlines() if "pip install" in line and "requirements.txt" in line]
+        assert installs and all("--require-hashes" in l and "--only-binary=:all:" in l for l in installs), wf.name  # sdists run build scripts at install
+
+
+def test_requirements_pin_and_hash_every_package_including_transitive_ones():
+    lock = (ROOT / "requirements.txt").read_text().replace("\\\n", " ")
+    entries = [e.split() for e in lock.splitlines() if e.strip() and not e.lstrip().startswith("#")]
+    assert len(entries) > 3  # direct dependencies alone would leave the transitive ones floating
+    for name, *hashes in entries:
+        assert "==" in name and hashes and all(h.startswith("--hash=sha256:") for h in hashes), name
+    direct = [l.split("==")[0].lower() for l in (ROOT / "requirements.in").read_text().splitlines() if "==" in l]
+    assert all(any(e[0].split("==")[0].lower() == d for e in entries) for d in direct)

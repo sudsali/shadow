@@ -289,24 +289,6 @@ def test_check_shadow_yml_survives_odd_yaml(tmp_path, body):
     doctor._check_shadow_yml(_Args(repo_root=str(tmp_path)), doctor._Result())
 
 
-def test_bedrock_probe_sends_no_temperature(monkeypatch):
-    # A model that rejects temperature runs fine in production (it retries without it); the probe must not fail it.
-    import boto3
-    seen = []
-
-    class _Client:
-        def converse(self, **kwargs):
-            seen.append(kwargs)
-            return {}
-    monkeypatch.setattr(boto3, "client", lambda *a, **k: _Client())
-    for var in ("BEDROCK_MODEL_ID", "BEDROCK_REPORTER_MODEL_ID", "BEDROCK_CRITIC_MODEL_ID", "BEDROCK_ISSUE_MODEL_ID"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("BEDROCK_MODEL_ID", "us.anthropic.claude-opus-10-0")  # a family the no-sampling pattern misses
-    r = doctor._Result()
-    doctor._check_bedrock_access(_Args(region="us-east-1", repo_root="/nonexistent"), r)
-    assert seen and all("temperature" not in k["inferenceConfig"] for k in seen)
-
-
 def test_doctor_aws_clients_fail_fast(monkeypatch):
     # botocore's default 60s timeout with retries would stall a preflight check for minutes.
     import boto3

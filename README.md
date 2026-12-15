@@ -69,7 +69,7 @@ Three agents. The Investigator emits structured findings with hypothesis, eviden
 
 This is generator–verifier as the **core architecture**, not a re-rank step. A single agent can't disprove itself; the pipeline forces independent verification before anything reaches your repo.
 
-**Cost-aware model split:** Investigator and Critic run on Opus 4.8 (deep search + independent verification). Reporter runs on Haiku 4.5 (cheap structured-JSON formatting). The two reasoning stages dominate token spend; the Reporter is a thin formatting pass.
+**Cost-aware model split:** Investigator and Critic run on Opus 5.5 (deep search + independent verification). Reporter runs on Haiku 5.5 (cheap structured-JSON formatting). The two reasoning stages dominate token spend; the Reporter is a thin formatting pass.
 
 ---
 
@@ -166,7 +166,7 @@ You pay the bill — Bedrock is invoked from your AWS account on your credential
 | Lever | Effect | Trade-off |
 |---|---|---|
 | `investigator_max_tool_calls: "5"` + `critic_max_tool_calls: "4"` (`with:` inputs) | ~50% cost cut | Quality cost on complex PRs |
-| Override `BEDROCK_MODEL_ID` to Haiku 4.5 across all stages | ~80% cost cut | Quality cost — bench before adopting |
+| Override `BEDROCK_MODEL_ID` to Haiku 5.5 across all stages | ~97% cost cut | Quality cost — bench before adopting |
 | `paths-ignore: ['**/*.md', 'docs/**', '.github/**']` in caller workflow | Zero cost on docs PRs | Docs PRs unreviewed |
 | Run only on labelled PRs: `if: contains(github.event.pull_request.labels.*.name, 'needs-shadow')` | Linear with label use | Maintainer must label |
 | AWS Budgets alarm at $50/month (email alert) | Spend visibility | Email-only today; auto-shutdown via `SHADOW_DISABLED` is a planned upgrade, not automatic |
@@ -209,11 +209,10 @@ review:
 # Env vars BEDROCK_MODEL_ID / BEDROCK_REPORTER_MODEL_ID / BEDROCK_CRITIC_MODEL_ID /
 # BEDROCK_ISSUE_MODEL_ID take precedence.
 models:
-  investigator: us.anthropic.claude-opus-4-8
-  critic: us.anthropic.claude-opus-4-8
-  reporter: us.anthropic.claude-haiku-4-5-20251001-v1:0   # PR-review JSON formatting only
-  # issue: us.anthropic.claude-sonnet-4-6   # issue/followup answers; defaults to `reporter`.
-  #                                          # Must support structured output (Haiku 4.5 / Sonnet 4.6).
+  investigator: us.anthropic.claude-opus-5-5
+  critic: us.anthropic.claude-opus-5-5
+  reporter: us.anthropic.claude-haiku-5-5   # PR-review JSON formatting only
+  # issue: us.anthropic.claude-sonnet-5-5   # issue/followup answers; defaults to `reporter`.
 ```
 
 ### Engine env vars
@@ -242,10 +241,10 @@ GitHub doesn't pass a caller's `env:` block to a reusable workflow. Under `shado
 | `BOT_REQUIRE_GUARDRAIL` | `true` | Production runs (`DRY_RUN=false`) refuse to start when `GUARDRAIL_ID` is unset — Shadow won't run without prompt-injection defense. On the reusable workflow, drive this via the `require_guardrail` **input** (`with: require_guardrail: 'false'`) — accepts `0`/`false`/`no`/`off`. `DRY_RUN=true` bypasses the gate regardless. |
 | `BOT_BLOCKED_URL_HOSTS` | unset | Host suffixes, comma or space separated (for example `.corp.example.com`), whose links the output filter blocks, so an internal link never reaches a public reply. Up to 20 entries. On the reusable workflow, set the repo or org variable `SHADOW_BLOCKED_URL_HOSTS`. |
 | `DRY_RUN` | `false` | When `true`, Shadow writes the artifact but doesn't post comments. Bypasses the `BOT_REQUIRE_GUARDRAIL` gate. |
-| `BEDROCK_MODEL_ID` | `us.anthropic.claude-opus-4-8` | Investigator model. |
-| `BEDROCK_REPORTER_MODEL_ID` | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | Reporter model. Default is Haiku because Bedrock's `outputConfig.textFormat` is Haiku-only over Converse today; Opus 4.7/4.8 reject it. |
+| `BEDROCK_MODEL_ID` | `us.anthropic.claude-opus-5-5` | Investigator model. |
+| `BEDROCK_REPORTER_MODEL_ID` | `us.anthropic.claude-haiku-5-5` | Reporter model. Default is Haiku because formatting JSON does not need a stronger model. |
 | `BEDROCK_CRITIC_MODEL_ID` | falls back to `BEDROCK_MODEL_ID` | Critic model. |
-| `BEDROCK_ISSUE_MODEL_ID` | falls back to `BEDROCK_REPORTER_MODEL_ID` | Issue/followup answer model. Decoupled from the PR Reporter so you can answer issues on a stronger model while keeping PR-review JSON formatting cheap. **Must support structured output** — Haiku 4.5 or Sonnet 4.6 (Opus 4.7/4.8 and Sonnet 5 reject it). |
+| `BEDROCK_ISSUE_MODEL_ID` | falls back to `BEDROCK_REPORTER_MODEL_ID` | Issue/followup answer model. Decoupled from the PR Reporter so you can answer issues on a stronger model while keeping PR-review JSON formatting cheap. **Must support structured output.** |
 | `GUARDRAIL_ID` / `GUARDRAIL_VERSION` | unset | Bedrock Guardrail ID + version. **The CFN Launch Stack provisions one by default**; copy the `GuardrailId`/`GuardrailVersion` outputs into these repo secrets after stack deploy. A later stack update that edits the guardrail does not publish a new version: create one and update `GUARDRAIL_VERSION`. **Required for production runs** — with `require_guardrail` defaulting to `true`, a `DRY_RUN=false` run refuses to start when these are unset (pass `require_guardrail: 'false'` under `with:` to opt out). When set, the guardrail scans each PR or issue title and body as untrusted input and filters model output on every Converse call, on top of the local sanitizer and prompt constraints. The diff, tool results and later turns go in plain text blocks and are not scanned by it. |
 | `KB_S3_BUCKET` / `KB_S3_KEY` | unset | Optional S3-hosted knowledge base appended to the Investigator's system prompt. Useful for project-specific conventions. The IAM role needs `s3:GetObject` on that bucket; CFN doesn't grant this — extend the role yourself. |
 | `SLACK_WEBHOOK_URL` | unset | Slack channel webhook for escalation pings. Set to a [Slack incoming webhook URL](https://api.slack.com/messaging/webhooks); the bot posts a one-line summary to that channel on every ESCALATE. The URL must start with `https://hooks.slack.com/services/`; any other value turns Slack off and logs a warning in the act job. |
@@ -327,7 +326,7 @@ The stack creates the OIDC provider (if needed), an IAM role with the canonical 
 
 You still need to **enable Bedrock model access** (the stack can't do this for you):
 
-> AWS Console → Bedrock (in your `BedrockRegion`) → Model access → enable `anthropic.claude-opus-4-8` AND `anthropic.claude-haiku-4-5`. Auto-subscribes in ≤ 15 min.
+> AWS Console → Bedrock (in your `BedrockRegion`) → Model access → enable `anthropic.claude-opus-5-5` AND `anthropic.claude-haiku-5-5`. Auto-subscribes in ≤ 15 min.
 
 After the stack is up:
 
@@ -464,6 +463,23 @@ The per-PR levers (under [What it costs](#what-it-costs)) bound a single review.
 
 ---
 
+## Incident controls
+
+None of these needs Bedrock or a code change. Each takes effect on the next run.
+
+| Need | Action | Effect |
+|---|---|---|
+| Stop all activity | Set the repo or org **variable** `SHADOW_DISABLED=true` | Both jobs skip: no model call, no AWS session, nothing posted. Unset it to resume. |
+| Stop PR reviews, keep issues | Set `BOT_AGENT_PIPELINE=0` | A PR event posts one short hand-off comment with the `needs-human` label, and a Slack ping if one is configured (reason `pipeline_disabled`). Issue events still run. |
+| Switch model | Change the `BEDROCK_MODEL_ID`, `BEDROCK_REPORTER_MODEL_ID`, `BEDROCK_CRITIC_MODEL_ID` or `BEDROCK_ISSUE_MODEL_ID` secret | The next run uses it. Every comment footer names the model and prompt that wrote it. |
+| Roll back the engine | Set the `uses:` ref and `shadow_ref` to the previous tag or SHA | The AWS role trusts only the refs in its trust policy, so add the older ref (CloudFormation `ShadowWorkflowRef`) first. A ref the role does not trust cannot assume it, so the run never reaches the model. |
+| Roll back a prompt | Bundled prompts roll back with the engine ref. For prompts in Secrets Manager, write the `AWSPREVIOUS` value back with `put-secret-value`. | The next run loads it. |
+| Revoke AWS access | Delete the role, as in Removing Shadow | Every run fails before the model call. |
+
+While Shadow is disabled it stays silent. It does not comment on each PR to say it is off, because that would add noise to every repository it covers.
+
+---
+
 ## Removing Shadow
 
 | Scope | How |
@@ -481,8 +497,8 @@ If you previously tried to set `SHADOW_DISABLED` as a Secret rather than a Varia
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `Could not assume role` from configure-aws-credentials | OIDC trust policy mismatch | Verify `sub` matches `repo:YOUR_ORG/YOUR_REPO:*` and `job_workflow_ref` includes the Shadow workflow path. Run `aws sts get-caller-identity` from a minimal workflow first. |
-| `AccessDeniedException` on Bedrock | Model access not enabled in region | AWS Console → Bedrock → Model access → enable Opus 4.8 + Haiku 4.5. |
-| `ValidationException` on Bedrock call | Wrong model ID format | Check `BEDROCK_MODEL_ID` is `us.anthropic.claude-opus-4-8` (no `-v1` suffix on 4.7/4.8). |
+| `AccessDeniedException` on Bedrock | Model access not enabled in region | AWS Console → Bedrock → Model access → enable Opus 5.5 + Haiku 5.5. |
+| `ValidationException` on Bedrock call | Wrong model ID format | Check `BEDROCK_MODEL_ID` is `us.anthropic.claude-opus-5-5` (no `-v1` suffix). |
 | `BOT_REQUIRE_GUARDRAIL=true and DRY_RUN=false but GUARDRAIL_ID is unset`, run exits 1 | Production run started without a guardrail wired in | Paste the stack's `GuardrailId`/`GuardrailVersion` outputs into the `GUARDRAIL_ID`/`GUARDRAIL_VERSION` repo secrets and forward them in the caller workflow's `secrets:`. To run without one, pass `require_guardrail: 'false'` under `with:`. |
 | `AccessDeniedException` on `bedrock:ApplyGuardrail` | IAM role lacks `bedrock:ApplyGuardrail` for the configured guardrail | Manual-setup only — add the `bedrock:ApplyGuardrail` statement scoped to your guardrail ARN (see [Manual setup](#manual-setup-alternative)). The Launch Stack grants it automatically. |
 | `AccessDeniedException` on `secretsmanager:GetSecretValue` (or every PR/issue/followup escalates with `prompt_load_failed` after setting `prompt_sm_prefix`) | Using [BYO prompts](#bring-your-own-prompts) but the IAM role can't read the secrets | Add a `secretsmanager:GetSecretValue` statement scoped to `arn:aws:secretsmanager:<region>:<acct>:secret:<prefix>/*-prompt*` (covers all eight prompt secrets — the five `pr-*` plus `issue-classify`/`issue-respond`/`followup`). The CFN Launch Stack does NOT grant this — you extend the role. Also confirm the secrets exist in `aws_region`. |

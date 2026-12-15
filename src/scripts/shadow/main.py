@@ -1660,12 +1660,11 @@ def _finalize_metrics(metrics, inv, crit):
     return metrics
 
 
-# USD per 1M tokens; an unlisted model is priced as _DEFAULT_MODEL, so a pricier override under-counts.
+# USD per 1M tokens on the `us.` cross-region profiles; an unlisted model is priced as _DEFAULT_MODEL, so a pricier override under-counts.
 _MODEL_PRICING_PER_M_TOKENS = {
-    "us.anthropic.claude-opus-4-7": {"input": 5.00, "output": 25.00},
-    "us.anthropic.claude-opus-4-8": {"input": 5.00, "output": 25.00},
-    "us.anthropic.claude-sonnet-4-6": {"input": 3.00, "output": 15.00},
-    "us.anthropic.claude-haiku-4-5-20251001-v1:0": {"input": 1.00, "output": 5.00},
+    "us.anthropic.claude-opus-5-5": {"input": 4.40, "output": 22.00, "cache_read": 0.22},
+    "us.anthropic.claude-sonnet-5-5": {"input": 2.20, "output": 11.00, "cache_read": 0.11},
+    "us.anthropic.claude-haiku-5-5": {"input": 0.11, "output": 0.55, "cache_read": 0.011},
 }
 
 
@@ -1678,11 +1677,11 @@ def _stage_cost(stage_metrics):
     out_tok = stage_metrics.get("output_tokens", 0) or 0
     cache_read = stage_metrics.get("cache_read_tokens", 0) or 0
     cache_write = stage_metrics.get("cache_write_tokens", 0) or 0
-    # Bedrock bills cache reads at 0.1x and cache writes at 1.25x the input price.
+    # Bedrock bills cache writes at 1.25x the input price.
     return round(
         (in_tok / 1_000_000.0) * pricing["input"]
         + (out_tok / 1_000_000.0) * pricing["output"]
-        + (cache_read / 1_000_000.0) * pricing["input"] * 0.1
+        + (cache_read / 1_000_000.0) * pricing["cache_read"]
         + (cache_write / 1_000_000.0) * pricing["input"] * 1.25,
         4,
     )
