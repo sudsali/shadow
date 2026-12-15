@@ -2,4 +2,4 @@
 #   pip-compile --generate-hashes --strip-extras requirements.in -o requirements.txt
 requests==2.33.1
 boto3==1.42.94
-PyYAML==6.0.2
+PyYAML==6.0.4
