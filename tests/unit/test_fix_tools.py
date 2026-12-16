@@ -79,7 +79,7 @@ def test_commit_phase_none_is_not_marked_ran():
 
 def test_max_tokens_stop_sets_error():
     out = _run(_bedrock(_resp("ID: 1 half a verd", stop="max_tokens")))
-    assert out.error == "max_tokens"
+    assert (out.error, out.incomplete) == ("max_tokens", "max_tokens")
     assert "half a verd" in out.text
 
 
@@ -209,12 +209,33 @@ def test_tool_call_log_keeps_clean_args():
     assert _summarize_args({"path": "src/foo.py", "start_line": 3}) == "path='src/foo.py', start_line=3"
 
 
-def test_refusal_stop_sets_error():
+def test_content_filtered_stop_sets_error():
     out = _run(_bedrock(_resp("I can't help with that", stop="content_filtered")))
-    assert out.error == "content_filtered"
+    assert (out.error, out.incomplete) == ("content_filtered", "content_filtered")
 
 
-def test_commit_phase_refusal_is_not_marked_ran():
+def test_commit_phase_content_filtered_is_not_marked_ran():
     out = _run(_bedrock(_resp("I can't help", stop="content_filtered")), max_turns=0, commit="commit")
     assert out.commit_phase_ran is False
     assert out.error == "content_filtered"
+
+
+def test_commit_phase_tool_use_stop_is_not_marked_ran():
+    out = _run(_bedrock(_resp("partial verdicts", stop="tool_use")), max_turns=0, commit="commit")
+    assert out.commit_phase_ran is False
+    assert out.incomplete == "tool_use"
+
+
+def test_finished_commit_phase_is_not_incomplete():
+    out = _run(_bedrock(_resp("verdicts")), max_turns=0, commit="commit")
+    assert out.error and out.incomplete is None
+
+
+def test_a_reply_without_a_stop_reason_is_incomplete():
+    out = _run(_bedrock({"output": {"message": {"role": "assistant", "content": [{"text": "x"}]}}, "usage": {}}))
+    assert out.incomplete == "missing stopReason"
+
+
+def test_a_normal_end_turn_is_complete():
+    out = _run(_bedrock(_resp("ID: 1 fine")))
+    assert (out.error, out.incomplete) == (None, None)

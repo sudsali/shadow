@@ -40,6 +40,7 @@ class AgentResult:
     max_turns_reached: bool = False
     commit_phase_ran: bool = False
     error: Optional[str] = None
+    incomplete: Optional[str] = None  # error label when the run ended early without a commit phase
     tool_trace: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -93,6 +94,7 @@ def run(
                 model_id=model_id,
             )
         result.text = _aggregate_all_assistant_text(messages)
+        result.incomplete = None if result.commit_phase_ran else result.error
         return result
 
     for turn in range(max(0, caps.max_turns)):
@@ -142,7 +144,7 @@ def run(
         if stop == "end_turn":
             return _finalize(None)
         if stop != "tool_use":
-            # Bedrock reports a Claude refusal as content_filtered; it and max_tokens mean the turn is incomplete.
+            # Any stop but end_turn (max_tokens, content_filtered, malformed_model_output, ...) means the turn did not finish.
             logger.warning("[%s turn=%d] stopped early: %s", agent_name, turn + 1, stop)
             return _finalize(stop or "missing stopReason")
 
@@ -211,7 +213,7 @@ def _run_commit_phase(bedrock_client, agent_name, system_prompt, messages,
         messages.append(msg)
     logger.info("[%s] commit phase emitted %d output tokens", agent_name, usage.get("outputTokens") or 0)
     stop = resp.get("stopReason")
-    if stop not in ("end_turn", "tool_use"):
+    if stop != "end_turn":
         logger.warning("[%s] commit phase stopped early: %s", agent_name, stop)
         result.error = stop or "missing stopReason"
     elif _extract_text(msg):

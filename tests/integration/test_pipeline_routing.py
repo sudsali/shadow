@@ -37,12 +37,12 @@ def run(monkeypatch):
     monkeypatch.setattr(m, "_write_artifact_pipeline", lambda **k: written.update(k))
     monkeypatch.setattr(m, "_write_artifact", lambda d: written.update(d))
 
-    def go(inv_text, outcome, throttled=False, inv_error=None, seen=None):
+    def go(inv_text, outcome, throttled=False, inv_error=None, seen=None, incomplete=None):
         if outcome is not None:
             crit, event, comments = outcome
             outcome = (crit, event and getattr(m.PipelineEvent, event), comments, {})
         monkeypatch.setattr(m, "_run_investigator",
-                            lambda *a, **k: m.agent_loop.AgentResult(text=inv_text, error=inv_error))
+                            lambda *a, **k: m.agent_loop.AgentResult(text=inv_text, error=inv_error, incomplete=incomplete))
         monkeypatch.setattr(m, "_run_critic_and_reporter", lambda **k: (seen if seen is not None else {}).update(k) or outcome)
         monkeypatch.setattr(m, "_bedrock_throttled", lambda b: throttled)
         cfg = SimpleNamespace(
@@ -198,5 +198,16 @@ def test_per_file_review_sees_the_whole_diff_and_the_incremental_diff_is_capped(
 
 @pytest.mark.parametrize("stop", ["content_filtered", "max_tokens"])
 def test_incomplete_investigator_without_findings_escalates(run, stop):
-    art = run("No issues found.", None, inv_error=stop)
+    art = run("No issues found.", (_crit(), None, []), inv_error=stop, incomplete=stop)
     assert (art["action"], art["reason"]) == ("ESCALATE", f"investigator_incomplete: {stop}")
+
+
+def test_incomplete_investigator_overturned_by_the_critic_escalates(run):
+    art = run("ID: C1\nSTATUS: CONFIRMED", (_crit(), None, []), inv_error="max_tokens", incomplete="max_tokens")
+    assert (art["action"], art["reason"]) == ("ESCALATE", "investigator_incomplete: max_tokens")
+
+
+def test_incomplete_investigator_still_posts_upheld_findings(run):
+    finding = {"file": "a.py", "line": 1, "severity": "BUG", "comment": "c"}
+    art = run("ID: C1\nSTATUS: CONFIRMED", (_crit(), None, [finding]), inv_error="max_tokens", incomplete="max_tokens")
+    assert art["action"] == "RESPOND" and art["inline_comments"] and "clean" not in art["response"]

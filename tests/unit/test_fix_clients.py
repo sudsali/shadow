@@ -316,5 +316,12 @@ def test_comment_list_cut_at_the_page_cap_is_a_failure_but_file_list_is_not(monk
 def test_reasoning_block_before_the_answer_is_skipped():
     _, c = _guarded_client({})
     c._client.converse = lambda **k: {"output": {"message": {"content": [
-        {"reasoningContent": {"reasoningText": {"text": "thinking"}}}, {"text": '{"a": 1}'}]}}, "usage": {}}
+        {"reasoningContent": {"reasoningText": {"text": "thinking"}}}, {"text": '{"a": 1}'}]}}, "stopReason": "end_turn", "usage": {}}
     assert c.invoke_with_usage("sys", "p", json_schema={})[0] == '{"a": 1}'
+
+
+@pytest.mark.parametrize("stop", ["content_filtered", "max_tokens"])
+def test_unfinished_turn_returns_no_answer(stop):
+    _, c = _guarded_client({})
+    c._client.converse = lambda **k: {"output": {"message": {"content": [{"text": "{}"}]}}, "stopReason": stop, "usage": {}}
+    assert c.invoke_with_usage("sys", "p", json_schema={})[0] is None

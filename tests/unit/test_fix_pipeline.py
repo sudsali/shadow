@@ -179,6 +179,13 @@ def test_fully_reviewed_files_leave_no_investigator_error(monkeypatch):
     assert (result.error, result.reviewed, result.skipped) == (None, 3, 0)
 
 
+def test_a_finished_file_does_not_hide_an_incomplete_one(monkeypatch):
+    results = iter([agent_loop.AgentResult(text="t", error="content_filtered", incomplete="content_filtered"),
+                    agent_loop.AgentResult(text="t", error="max_turns", commit_phase_ran=True)])
+    monkeypatch.setattr(agent_loop, "run", lambda **k: next(results))
+    cfg = SimpleNamespace(review_profile="maintainer", codebase_test_dir="", per_file_max_files=12, agent_max_diff_chars=100_000)
+    assert main._run_investigator(cfg, _diff(2), user_prompt="u", pipeline_deadline=None).incomplete == "content_filtered"
+
 def test_files_dropped_by_the_cap_are_not_a_deadline_hit(monkeypatch):
     # Only a real time cut-off is a per_file_deadline; a cap drop still skips files so the review is not clean.
     monkeypatch.setattr(agent_loop, "run", lambda **k: agent_loop.AgentResult(text="t"))

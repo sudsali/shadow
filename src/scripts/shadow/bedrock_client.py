@@ -193,6 +193,10 @@ class BedrockClient:
                 logger.warning("Guardrail intervened: stopReason=guardrail_intervened")
                 self._record_guardrail(effective_model)
                 return None, resp.get("usage", {}) or {}
+            if resp.get("stopReason") != "end_turn":
+                # Only an end_turn reply is a complete answer.
+                logger.warning("Bedrock turn incomplete: stopReason=%s", resp.get("stopReason"))
+                return None, resp.get("usage", {}) or {}
             output = resp.get("output", {}).get("message", {}).get("content", [])
             if not output:
                 raise ValueError("Empty Bedrock response")
