@@ -109,7 +109,7 @@ def _check_bedrock_access(args, result):
         return
     # Real Converse call: ListInferenceProfiles passes even without per-account model access.
     from . import shadow_config
-    from .config import _DEFAULT_MODEL, _DEFAULT_REPORTER_MODEL, _scrub_model_id
+    from .config import _DEFAULT_CRITIC_FALLBACK_MODEL, _DEFAULT_MODEL, _DEFAULT_REPORTER_MODEL, _scrub_model_id
     # Resolve models exactly as Config does (env > .shadow.yml > default) so overrides are probed.
     _default_opus = _DEFAULT_MODEL
     _default_haiku = _DEFAULT_REPORTER_MODEL
@@ -119,11 +119,14 @@ def _check_bedrock_access(args, result):
     investigator = resolve("BEDROCK_MODEL_ID", "investigator", _default_opus)
     reporter = resolve("BEDROCK_REPORTER_MODEL_ID", "reporter", _default_haiku)
     critic = resolve("BEDROCK_CRITIC_MODEL_ID", "critic", investigator)
+    critic_fallback = resolve("BEDROCK_CRITIC_FALLBACK_MODEL_ID", "critic_fallback", _DEFAULT_CRITIC_FALLBACK_MODEL)
     issue = resolve("BEDROCK_ISSUE_MODEL_ID", "issue", reporter)
     # (label, model_id, needs_structured_output): some models reject outputConfig, so probe with a schema.
     needed = [("Investigator", investigator, False), ("Reporter", reporter, True)]
     if critic != investigator:
         needed.append(("Critic", critic, False))
+    if critic_fallback not in (critic, investigator):
+        needed.append(("Critic fallback", critic_fallback, False))
     if issue != reporter:
         needed.append(("Issue", issue, True))
     try:
@@ -160,7 +163,7 @@ def _check_bedrock_access(args, result):
         if label in ("Reporter", "Issue") and ("output_config" in _lm or "outputconfig" in _lm
                                                 or "extra inputs are not permitted" in _lm):
             struct_hint = (" — this model may not support structured output "
-                           "over Bedrock (use Haiku 4.5 or Sonnet 4.6, not Opus 4.8 / Sonnet 5)")
+                           "over Bedrock (the default Haiku 5.5 does)")
         result.failed(
             f"Bedrock {label} model {model_id} unreachable in {region}: {exc_type}{struct_hint}",
             f"console → Bedrock → Model access (region: {region}) — see {_DOC_BASE}aws-setup; "

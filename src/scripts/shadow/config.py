@@ -13,6 +13,8 @@ logger = logging.getLogger("shadow")
 _DEFAULT_MODEL = "us.anthropic.claude-opus-5-5"
 # Haiku: the Reporter only formats JSON, and the README documents this default.
 _DEFAULT_REPORTER_MODEL = "us.anthropic.claude-haiku-5-5"
+# Opus 5.5 can end a Critic turn with content_filtered on ordinary code; Anthropic lists Opus 4.8 as its fallback target.
+_DEFAULT_CRITIC_FALLBACK_MODEL = "us.anthropic.claude-opus-4-8"
 
 
 class Config:
@@ -49,7 +51,7 @@ class Config:
                 "BEDROCK_REPORTER_MODEL_ID to override.",
                 self.reporter_model_id, self.bedrock_model_id,
             )
-        # Override must support Bedrock structured output (Haiku 4.5 / Sonnet 4.6 do; Opus does not).
+        # Override must support Bedrock structured output; `doctor` probes it.
         self.issue_model_id = _scrub_model_id(shadow_config.env_or(
             "BEDROCK_ISSUE_MODEL_ID",
             shadow_config.get(yml, "models", "issue"),
@@ -66,6 +68,12 @@ class Config:
         ), self.bedrock_model_id)
         if self.critic_model_id != self.bedrock_model_id:
             logger.info("Critic model override: %s (default: %s)", self.critic_model_id, self.bedrock_model_id)
+        # Set equal to the Critic model to turn the retry off.
+        self.critic_fallback_model_id = _scrub_model_id(shadow_config.env_or(
+            "BEDROCK_CRITIC_FALLBACK_MODEL_ID",
+            shadow_config.get(yml, "models", "critic_fallback"),
+            _DEFAULT_CRITIC_FALLBACK_MODEL,
+        ), _DEFAULT_CRITIC_FALLBACK_MODEL)
 
         self.kb_s3_bucket = os.getenv("KB_S3_BUCKET", "")
         self.kb_s3_key = os.getenv("KB_S3_KEY", "")

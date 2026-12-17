@@ -124,3 +124,6 @@ def test_pricing_table_covers_haiku_reporter():
     assert _DEFAULT_REPORTER_MODEL in _MODEL_PRICING_PER_M_TOKENS
 
 
+def test_the_critic_fallback_default_has_a_price():
+    from shadow.config import _DEFAULT_CRITIC_FALLBACK_MODEL
+    assert _DEFAULT_CRITIC_FALLBACK_MODEL in _MODEL_PRICING_PER_M_TOKENS

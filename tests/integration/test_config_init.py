@@ -67,7 +67,7 @@ def test_env_overrides_yaml(monkeypatch):
 
 _MODEL_ENV_VARS = (
     "BEDROCK_MODEL_ID", "BEDROCK_REPORTER_MODEL_ID", "BEDROCK_CRITIC_MODEL_ID",
-    "BEDROCK_ISSUE_MODEL_ID",
+    "BEDROCK_ISSUE_MODEL_ID", "BEDROCK_CRITIC_FALLBACK_MODEL_ID",
 )
 
 
@@ -90,6 +90,7 @@ def test_defaults_resolve_to_builtin_models(monkeypatch):
         assert cfg.critic_model_id == _DEFAULT_MODEL
         assert cfg.reporter_model_id == _DEFAULT_REPORTER_MODEL
         assert cfg.issue_model_id == _DEFAULT_REPORTER_MODEL
+        assert cfg.critic_fallback_model_id == "us.anthropic.claude-opus-4-8"
 
 
 def test_yaml_models_block_overrides_per_stage(monkeypatch):
@@ -102,6 +103,7 @@ def test_yaml_models_block_overrides_per_stage(monkeypatch):
             "models:\n"
             "  investigator: us.anthropic.claude-sonnet-4-6\n"
             "  critic: us.anthropic.claude-opus-4-7\n"
+            "  critic_fallback: us.anthropic.claude-opus-5\n"
             "  reporter: us.anthropic.claude-haiku-4-5-20251001-v1:0\n"
         )
         monkeypatch.setenv("SHADOW_REPO_ROOT", tmp)
@@ -109,6 +111,7 @@ def test_yaml_models_block_overrides_per_stage(monkeypatch):
         cfg = Config()
         assert cfg.bedrock_model_id == "us.anthropic.claude-sonnet-4-6"
         assert cfg.critic_model_id == "us.anthropic.claude-opus-4-7"
+        assert cfg.critic_fallback_model_id == "us.anthropic.claude-opus-5"
         assert "haiku" in cfg.reporter_model_id
 
 
@@ -477,3 +480,14 @@ def test_slack_is_enabled_only_for_an_https_slack_webhook(monkeypatch, url, enab
         monkeypatch.setenv("SHADOW_REPO_ROOT", tmp)
         from shadow.config import Config
         assert Config().enable_slack is enabled
+
+
+def test_env_critic_fallback_beats_yaml_and_is_scrubbed(monkeypatch):
+    _set_required_env(monkeypatch)
+    _clear_model_env(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, ".shadow.yml").write_text("models:\n  critic_fallback: us.anthropic.claude-opus-5\n")
+        monkeypatch.setenv("SHADOW_REPO_ROOT", tmp)
+        monkeypatch.setenv("BEDROCK_CRITIC_FALLBACK_MODEL_ID", " us.anthropic.claude-opus-4-8` ")
+        from shadow.config import Config
+        assert Config().critic_fallback_model_id == "us.anthropic.claude-opus-4-8"

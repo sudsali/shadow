@@ -197,7 +197,9 @@ def analyze():
         })
         return
 
-    if not is_followup and not is_pr_update and any(
+    # A manual run on a PR is a maintainer asking for a review, e.g. after a push run never started.
+    is_manual_pr_run = is_pr and cfg.event_type == "workflow_dispatch"
+    if not is_followup and not is_pr_update and not is_manual_pr_run and any(
             _is_bot_comment(c, cfg) for c in comments_data):
         _write_artifact({"action": "SKIP", "reason": "already_commented", "is_pr": is_pr})
         return
@@ -299,7 +301,7 @@ def analyze():
         prompt_id = prompts.prompt_version(tmpl)
 
     schema = FOLLOWUP_SCHEMA if is_followup else ISSUE_RESPONSE_SCHEMA
-    # The issue model must accept structured output (outputConfig.textFormat); Opus 4.8 / Sonnet 5 reject it.
+    # The issue model must accept structured output (outputConfig.textFormat); `doctor` probes it.
     raw = bedrock.invoke(system_prompt, user_prompt, json_schema=schema,
                          cache_prefix=True, model_id=cfg.issue_model_id)
 
@@ -1189,7 +1191,7 @@ def _run_agent_pipeline(*, cfg, gh, bedrock, number, title, body, html_url, item
         logger.error("Invalid pipeline_event %r; coercing to UNKNOWN_PIPELINE_EVENT", pipeline_event)
         pipeline_event = PipelineEvent.UNKNOWN_PIPELINE_EVENT
     if crit_result is not None:
-        metrics["critic"] = _agent_metrics(crit_result, model_id=cfg.critic_model_id)
+        metrics["critic"] = _agent_metrics(crit_result, model_id=crit_result.model_id or cfg.critic_model_id)
     if pipeline_event in _CRITIC_STAGE_EVENTS:
         metrics["critic"]["skip_reason"] = pipeline_event.value
     metrics["reporter"] = reporter_metrics
@@ -1350,6 +1352,8 @@ _NON_PRODUCT_PATH = re.compile(
 )
 # Stop starting per-file loops when less than this is left, so the Critic and Reporter still run.
 _PER_FILE_RESERVE_SECONDS = 240
+# About two Critic turns; a fallback rerun with less time rarely produces verdicts.
+_CRITIC_FALLBACK_MIN_SECONDS = 60
 
 
 def _diff_file_chunks(diff_text, test_dir="", max_files=12):
@@ -1473,7 +1477,7 @@ def _run_critic_and_reporter(*, cfg, bedrock, tool_runner, critic_system, critic
         f"<diff>\n{critic_diff}\n</diff>"
     )
     critic_untrusted = _format_pr_input(title, body)
-    crit_result = agent_loop.run(
+    critic_kwargs = dict(
         bedrock_client=bedrock, agent_name="critic",
         system_prompt=critic_system,
         user_prompt=critic_trusted,
@@ -1484,6 +1488,23 @@ def _run_critic_and_reporter(*, cfg, bedrock, tool_runner, critic_system, critic
         commit_phase_user_prompt=prompts.get_pr_critic_commit_prompt() or None,
         model_id=cfg.critic_model_id,
     )
+    crit_result = agent_loop.run(**critic_kwargs)
+    # Rerun from the start: reasoning blocks are bound to the model that wrote them, and replaying them to another can fail.
+    if crit_result.incomplete == "content_filtered" and cfg.critic_fallback_model_id != cfg.critic_model_id:
+        left = None if pipeline_deadline is None else pipeline_deadline - time.monotonic()
+        if left is not None and left < _CRITIC_FALLBACK_MIN_SECONDS + cfg.reporter_min_remaining_seconds:
+            logger.warning("Critic turn filtered with %ds left; no time for the fallback", left)
+            crit_result.error = "content_filtered; no time left for the fallback"
+        else:
+            logger.warning("Critic turn filtered on %s; rerunning on %s", cfg.critic_model_id, cfg.critic_fallback_model_id)
+            filtered = crit_result
+            crit_result = agent_loop.run(**dict(critic_kwargs, model_id=cfg.critic_fallback_model_id))
+            crit_result.model_id = cfg.critic_fallback_model_id
+            crit_result.tool_trace = filtered.tool_trace + crit_result.tool_trace
+            # shortcut: the filtered attempt is priced at the fallback model's rate; split the stage if it ever matters.
+            for attr in ("turns", "tool_calls", "tool_output_chars",
+                         "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+                setattr(crit_result, attr, getattr(crit_result, attr) + getattr(filtered, attr))
 
     if not crit_result.text or (crit_result.error and not crit_result.commit_phase_ran):
         skipped_metrics["skip_reason"] = PipelineEvent.CRITIC_FAILED.value
@@ -1677,6 +1698,7 @@ _MODEL_PRICING_PER_M_TOKENS = {
     "us.anthropic.claude-opus-5-5": {"input": 4.40, "output": 22.00, "cache_read": 0.22},
     "us.anthropic.claude-sonnet-5-5": {"input": 2.20, "output": 11.00, "cache_read": 0.11},
     "us.anthropic.claude-haiku-5-5": {"input": 0.11, "output": 0.55, "cache_read": 0.011},
+    "us.anthropic.claude-opus-4-8": {"input": 5.50, "output": 27.50, "cache_read": 0.55},
 }
 
 

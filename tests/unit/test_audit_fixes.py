@@ -46,6 +46,46 @@ def test_critic_that_errors_mid_run_fails_the_stage(monkeypatch):
     assert out[1] is main.PipelineEvent.CRITIC_FAILED
 
 
+
+def _critic_run(monkeypatch, results, fallback="fb", seconds_left=None):
+    import time
+    from types import SimpleNamespace
+    calls = []
+    monkeypatch.setattr(agent_loop, "run", lambda **k: calls.append(k["model_id"]) or results.pop(0))
+    cfg = SimpleNamespace(critic_model_id="c", critic_fallback_model_id=fallback, agent_max_diff_chars=100_000,
+                          reporter_min_remaining_seconds=60)
+    out = main._run_critic_and_reporter(
+        cfg=cfg, bedrock=None, tool_runner=None, critic_system="s", critic_caps=None, reporter_system="r",
+        diff="d", title="t", body="b", investigator_text="ID: C1\nSTATUS: CONFIRMED",
+        investigator_max_turns_reached=False,
+        pipeline_deadline=None if seconds_left is None else time.monotonic() + seconds_left)
+    return out, calls
+
+
+def _filtered():
+    return agent_loop.AgentResult(error="content_filtered", incomplete="content_filtered", turns=1, tool_calls=1,
+                                  input_tokens=100, output_tokens=7, tool_trace=[{"t": 1}])
+
+
+def test_filtered_critic_reruns_on_the_fallback_model(monkeypatch):
+    ok = agent_loop.AgentResult(text="", error="max_turns", turns=3, tool_calls=2,
+                                input_tokens=50, output_tokens=3, tool_trace=[{"t": 2}])
+    (crit, _, _, _), calls = _critic_run(monkeypatch, [_filtered(), ok])
+    assert calls == ["c", "fb"]
+    assert (crit.model_id, crit.input_tokens, crit.output_tokens) == ("fb", 150, 10)
+    assert (crit.turns, crit.tool_calls) == (4, 3)  # counters match the merged trace
+    assert crit.tool_trace == [{"t": 1}, {"t": 2}]
+
+
+def test_fallback_equal_to_the_critic_model_turns_the_retry_off(monkeypatch):
+    out, calls = _critic_run(monkeypatch, [_filtered()], fallback="c")
+    assert calls == ["c"] and out[1] is main.PipelineEvent.CRITIC_FAILED
+
+
+def test_a_filtered_fallback_still_fails_closed(monkeypatch):
+    out, calls = _critic_run(monkeypatch, [_filtered(), _filtered()])
+    assert calls == ["c", "fb"] and out[1] is main.PipelineEvent.CRITIC_FAILED
+
 def test_act_fails_the_job_without_a_valid_artifact(monkeypatch, tmp_path):
     for k, v in {"GITHUB_TOKEN": "x", "EVENT_TYPE": "issues", "ISSUE_NUMBER": "1", "GITHUB_REPOSITORY": "o/r",
                  "BOT_REQUIRE_GUARDRAIL": "false", "SHADOW_REPO_ROOT": str(tmp_path)}.items():
@@ -375,3 +415,15 @@ def test_ci_check_names_always_pass_the_output_filter_and_show_no_hidden_charact
     scrubbed = main._scrub_ci_summary(name)
     assert sanitize(scrubbed) is not None
     assert not any(unicodedata.category(c) in ("Cf", "Cc") and c not in "\n" for c in scrubbed)
+
+
+def test_no_fallback_rerun_without_time_to_finish_it(monkeypatch):
+    (crit, event, _, _), calls = _critic_run(monkeypatch, [_filtered()], seconds_left=90)
+    assert calls == ["c"] and event is main.PipelineEvent.CRITIC_FAILED
+    assert crit.error == "content_filtered; no time left for the fallback"
+
+
+def test_fallback_reruns_when_enough_time_is_left(monkeypatch):
+    _, calls = _critic_run(monkeypatch, [_filtered(), _filtered()], seconds_left=130)
+    assert calls == ["c", "fb"]
+

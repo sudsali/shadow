@@ -41,6 +41,7 @@ class AgentResult:
     commit_phase_ran: bool = False
     error: Optional[str] = None
     incomplete: Optional[str] = None  # error label when the run ended early without a commit phase
+    model_id: Optional[str] = None  # set only when a fallback model produced this result
     tool_trace: List[Dict[str, Any]] = field(default_factory=list)
 
 

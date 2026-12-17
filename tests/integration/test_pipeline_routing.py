@@ -211,3 +211,9 @@ def test_incomplete_investigator_still_posts_upheld_findings(run):
     finding = {"file": "a.py", "line": 1, "severity": "BUG", "comment": "c"}
     art = run("ID: C1\nSTATUS: CONFIRMED", (_crit(), None, [finding]), inv_error="max_tokens", incomplete="max_tokens")
     assert art["action"] == "RESPOND" and art["inline_comments"] and "clean" not in art["response"]
+
+
+def test_metrics_name_the_fallback_model_that_produced_the_verdicts(run):
+    crit = _m().agent_loop.AgentResult(text="verdicts", model_id="fallback-model")
+    art = run("ID: C1\nSTATUS: CONFIRMED", (crit, None, []))
+    assert art["metrics"]["critic"]["model_id"] == "fallback-model"

@@ -22,6 +22,20 @@ def test_already_commented_skips_a_fresh_event(_run):
     assert (art["action"], art["reason"]) == ("SKIP", "already_commented")
 
 
+def test_manual_run_on_a_pr_reviews_despite_earlier_bot_comments(_run, monkeypatch):
+    reviewed = []
+    monkeypatch.setattr(main_mod, "_run_agent_pipeline", lambda **k: reviewed.append(k["number"])
+                        or main_mod._write_artifact({"action": "RESPOND"}))
+    _run({**_item(), "pull_request": {"url": "u"}}, [_comment(BOT_ACTOR, "stale notice")],
+         event_type="workflow_dispatch", event_action="")
+    assert reviewed == ["42"]
+
+
+def test_manual_run_on_an_issue_still_skips_after_an_answer(_run):
+    art = _run(_item(), [_comment(BOT_ACTOR, "answer")], event_type="workflow_dispatch", event_action="")
+    assert (art["action"], art["reason"]) == ("SKIP", "already_commented")
+
+
 # _run_agent_pipeline(): pre-flight cost caps
 
 class _BigGh:

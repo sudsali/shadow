@@ -280,14 +280,13 @@ def test_doctor_probes_model_ids_as_config_scrubs_them(monkeypatch, tmp_path):
             seen.append(kwargs["modelId"])
             return {}
     monkeypatch.setattr(boto3, "client", lambda *a, **k: _Client())
-    for var in ("BEDROCK_MODEL_ID", "BEDROCK_REPORTER_MODEL_ID", "BEDROCK_CRITIC_MODEL_ID", "BEDROCK_ISSUE_MODEL_ID"):
-        monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("BEDROCK_MODEL_ID", " foo`bar` ")
     monkeypatch.setenv("BEDROCK_REPORTER_MODEL_ID", "rep`x")
     monkeypatch.setenv("BEDROCK_CRITIC_MODEL_ID", "cri tic")
     monkeypatch.setenv("BEDROCK_ISSUE_MODEL_ID", "is`sue")
+    monkeypatch.setenv("BEDROCK_CRITIC_FALLBACK_MODEL_ID", "fall`back")
     doctor._check_bedrock_access(SimpleNamespace(region="us-east-1", repo_root=str(tmp_path)), doctor._Result())
-    assert sorted(seen) == ["critic", "foobar", "issue", "repx"]
+    assert sorted(seen) == ["critic", "fallback", "foobar", "issue", "repx"]
 
 
 _URL = "see https://wiki.corp.example.com/page and https://tools.example.net/x"
