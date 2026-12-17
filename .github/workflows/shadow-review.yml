@@ -112,7 +112,7 @@ jobs:
       statuses: read
     steps:
       - name: Checkout caller repo (base branch — secure by design)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # No `ref:` here: pull_request_target defaults to base branch HEAD,
@@ -120,7 +120,7 @@ jobs:
           # secrets to attacker code (the "pwn request" pattern).
 
       - name: Checkout Shadow bot
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: sudsali/shadow
           ref: ${{ inputs.shadow_ref }}
@@ -220,12 +220,12 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout caller repo (for .shadow.yml — bot_name etc.)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Checkout Shadow bot
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: sudsali/shadow
           ref: ${{ inputs.shadow_ref }}
