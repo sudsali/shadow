@@ -14,7 +14,7 @@ on:
     inputs:
       shadow_ref:
         type: string
-        default: v1.14
+        default: v1.15
         description: "git ref of sudsali/shadow to clone (tag, branch, or sha)"
       pr_number:
         type: string
