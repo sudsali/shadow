@@ -106,6 +106,7 @@ def _str_field(val):
 
 def _bedrock_unavailable_reason(bedrock):
     """Return "bedrock_unavailable: <model_id>:<exception_class>" naming the failed model,
+    "model_incomplete: <model_id>:stopReason=<reason>" when the model replied but did not finish,
     or bare "bedrock_unavailable" when no failure was recorded (e.g. breaker already open)."""
     try:
         last = bedrock.last_failed_model()
@@ -114,7 +115,8 @@ def _bedrock_unavailable_reason(bedrock):
     if not last:
         return "bedrock_unavailable"
     model_id, exc_name = last
-    return f"bedrock_unavailable: {model_id}:{exc_name}"
+    kind = "model_incomplete" if exc_name.startswith("stopReason=") else "bedrock_unavailable"
+    return f"{kind}: {model_id}:{exc_name}"
 
 
 def _bedrock_throttled(bedrock):

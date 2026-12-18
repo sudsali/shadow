@@ -85,6 +85,7 @@ def run(
         ),
     }]
     per_tool_calls = defaultdict(int)
+    retried_empty_tool_use = False
 
     def _finalize(termination_reason: Optional[str] = None, budget_exhausted: bool = False):
         if termination_reason and not result.error:
@@ -154,7 +155,13 @@ def run(
             msg, agent_name, turn + 1, tool_runner, caps, result, per_tool_calls,
         )
         if not tool_results:
-            return _finalize("stopReason was tool_use but no toolUse blocks emitted")
+            if retried_empty_tool_use or turn + 1 >= caps.max_turns:
+                return _finalize("stopReason was tool_use but no toolUse blocks emitted")
+            # Models intermittently stop on tool_use without the block, so the same turn is resampled once.
+            logger.warning("[%s turn=%d] tool_use stop with no toolUse block; retrying the turn", agent_name, turn + 1)
+            retried_empty_tool_use = True
+            messages.pop()
+            continue
 
         # Append before the cap check: Bedrock rejects a tool_use turn with no following toolResult.
         messages.append({"role": "user", "content": tool_results})

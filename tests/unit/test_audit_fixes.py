@@ -473,7 +473,7 @@ def test_the_throttle_flag_follows_this_threads_latest_call():
     throttle = ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
     seen = [client.this_thread_was_throttled()]
     for record in (lambda: client._record_failure("m", throttle), lambda: client._record_success("m"),
-                   lambda: client._record_failure("m", throttle), lambda: client._record_guardrail("m"),
+                   lambda: client._record_failure("m", throttle), lambda: client._record_unfinished("m", "GuardrailIntervention"),
                    lambda: client._record_failure("m", ValueError("x"))):
         record()
         seen.append(client.this_thread_was_throttled())

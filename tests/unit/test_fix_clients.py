@@ -328,7 +328,10 @@ def test_reasoning_block_before_the_answer_is_skipped():
 def test_unfinished_turn_returns_no_answer(stop):
     _, c = _guarded_client({})
     c._client.converse = lambda **k: {"output": {"message": {"content": [{"text": "{}"}]}}, "stopReason": stop, "usage": {}}
-    assert c.invoke_with_usage("sys", "p", json_schema={})[0] is None
+    assert c.invoke_with_usage("sys", "p", json_schema={}, model_id="m")[0] is None
+    assert c.last_failed_model() == ("m", f"stopReason={stop}") and not c._failures.get("m")
+    from shadow.main import _bedrock_unavailable_reason
+    assert _bedrock_unavailable_reason(c) == f"model_incomplete: m:stopReason={stop}"
 
 
 class _CountingLock:
@@ -348,5 +351,5 @@ def test_breaker_bookkeeping_runs_under_the_lock():
     c._lock, c._thread = _CountingLock(), threading.local()
     c._record_failure("m", ValueError("x"))
     c._record_success("m")
-    c._record_guardrail("m")
+    c._record_unfinished("m", "GuardrailIntervention")
     assert c._lock.entered == 3

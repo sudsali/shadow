@@ -59,7 +59,7 @@ class BedrockClient:
         # Per-model breaker: Reporter (Haiku) and Investigator/Critic (Opus) default to separate throttle pools.
         self._failures = {}
         self._open_models = {}  # model_id -> when the breaker opened
-        # (model_id, exception_class_name, monotonic_timestamp, is_throttle) or None.
+        # (model_id, exception_class_name or unfinished stopReason, monotonic_timestamp, is_throttle) or None.
         self._last_failure = None
         self._timeout_clients = {}
         # Parallel Critic runs share this client: breaker bookkeeping and the timeout-client cache are read-modify-writes.
@@ -127,19 +127,19 @@ class BedrockClient:
             f"Bedrock failed for {model_id} ({n}/{_CIRCUIT_BREAKER_THRESHOLD}): {error_label(exc)}"
         )
 
-    def _record_guardrail(self, model_id):
-        """Record a GuardrailIntervention as the last failure without counting it toward the breaker."""
+    def _record_unfinished(self, model_id, reason):
+        """Record a reply the model did not finish (guardrail, max_tokens, ...) as the last failure without counting it toward the breaker."""
         self._thread.throttled = False
         with self._lock:
             self._last_failure = (
                 model_id,
-                "GuardrailIntervention",
+                reason,
                 time.monotonic(),
                 False,  # never a throttle
             )
 
     def last_failed_model(self) -> Optional[Tuple[str, str]]:
-        """Return (model_id, exception_class_name) of the latest failure, or None; a success clears it."""
+        """Return (model_id, exception class or unfinished stopReason) of the latest failure, or None; a success clears it."""
         if self._last_failure is None:
             return None
         model_id, exc_name, _ts, _is_throttle = self._last_failure
@@ -213,11 +213,12 @@ class BedrockClient:
             if resp.get("stopReason") == "guardrail_intervened":
                 # The trace can carry the matched secret or PII, and Actions logs may be public.
                 logger.warning("Guardrail intervened: stopReason=guardrail_intervened")
-                self._record_guardrail(effective_model)
+                self._record_unfinished(effective_model, "GuardrailIntervention")
                 return None, resp.get("usage", {}) or {}
             if resp.get("stopReason") != "end_turn":
                 # Only an end_turn reply is a complete answer.
                 logger.warning("Bedrock turn incomplete: stopReason=%s", resp.get("stopReason"))
+                self._record_unfinished(effective_model, f"stopReason={resp.get('stopReason')}")
                 return None, resp.get("usage", {}) or {}
             output = resp.get("output", {}).get("message", {}).get("content", [])
             if not output:
@@ -267,7 +268,7 @@ class BedrockClient:
             resp = self._client_for_timeout(timeout_seconds).converse(**kwargs)
             if resp.get("stopReason") == "guardrail_intervened":
                 logger.warning("Guardrail intervened on tool-use turn: stopReason=guardrail_intervened")
-                self._record_guardrail(effective_model)
+                self._record_unfinished(effective_model, "GuardrailIntervention")
                 return None
             self._record_success(effective_model)
             return resp

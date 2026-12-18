@@ -83,6 +83,28 @@ def test_max_tokens_stop_sets_error():
     assert "half a verd" in out.text
 
 
+def test_tool_use_stop_without_a_tool_call_is_retried_once():
+    sent = []
+
+    class _B:
+        def converse_with_tools(self, **k):
+            sent.append(len(k["messages"]))
+            return [_resp("notes", stop="tool_use"), _resp("findings")][len(sent) - 1]
+    out = _run(_B())
+    assert (out.error, out.text, sent) == (None, "findings", [1, 1])
+
+
+def test_second_tool_use_stop_without_a_tool_call_ends_the_run():
+    out = _run(_bedrock(_resp("a", stop="tool_use"), _resp("b", stop="tool_use")), max_turns=5)
+    assert out.error == "stopReason was tool_use but no toolUse blocks emitted"
+
+
+def test_tool_use_stop_without_a_tool_call_on_the_last_turn_keeps_its_text():
+    out = _run(_bedrock(_resp("verdicts", stop="tool_use")), max_turns=1)
+    assert (out.error, out.text, out.max_turns_reached) == (
+        "stopReason was tool_use but no toolUse blocks emitted", "verdicts", False)
+
+
 def test_commit_phase_max_tokens_is_not_marked_ran():
     out = _run(_bedrock(_resp("cut off", stop="max_tokens")), max_turns=0, commit="commit")
     assert out.commit_phase_ran is False

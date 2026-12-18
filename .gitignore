@@ -17,3 +17,5 @@ actionlint_*.tar.gz
 
 # Hackathon / demo prep. Lives in a separate private repo.
 demo/
+*.egg-info/
+.coverage
