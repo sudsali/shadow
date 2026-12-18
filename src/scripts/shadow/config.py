@@ -200,6 +200,13 @@ class Config:
             agent_max_diff = 200_000
         self.agent_max_diff_chars = agent_max_diff
         self.review_profile = resolve_review_profile(yml)
+        self.review_depth = resolve_review_depth(yml, self.review_profile)
+        # 0 would leave every finding unchecked, so it means the default (parallelism floors at 1).
+        self.critic_finding_max_tool_calls = _int_env("BOT_CRITIC_FINDING_MAX_TOOL_CALLS", 6) or 6
+        self.critic_finding_max_turns = _int_env("BOT_CRITIC_FINDING_MAX_TURNS", 4) or 4
+        self.critic_max_findings = _int_env("BOT_CRITIC_MAX_FINDINGS", 24) or 24
+        self.critic_parallelism = max(1, _int_env("BOT_CRITIC_PARALLELISM", 4))
+        self.investigator_file_max_tool_calls = _int_env("BOT_INVESTIGATOR_FILE_MAX_TOOL_CALLS", 30)
         self.escalate_bug_reports = str(shadow_config.env_or(
             "BOT_ESCALATE_BUG_REPORTS", shadow_config.get(yml, "bot", "escalate_bug_reports"), "true",
         )).strip().lower() not in ("0", "false", "no", "off")
@@ -280,6 +287,20 @@ def resolve_review_profile(yml):
         logger.warning("Unknown review profile %r; using 'precise'", profile)
         profile = "precise"
     return profile
+
+
+def resolve_review_depth(yml, profile):
+    """`fixed` or `adaptive`; adaptive needs the maintainer profile, whose per-file loops and confidence cut it builds on."""
+    depth = str(shadow_config.env_or(
+        "BOT_REVIEW_DEPTH", shadow_config.get(yml, "review", "depth"), "fixed",
+    )).strip().lower()
+    if depth not in ("fixed", "adaptive"):
+        logger.warning("Unknown review depth %r; using 'fixed'", depth)
+        return "fixed"
+    if depth == "adaptive" and profile != "maintainer":
+        logger.warning("Review depth 'adaptive' needs the maintainer profile; using 'fixed'")
+        return "fixed"
+    return depth
 
 
 def _scrub_attribution(val):

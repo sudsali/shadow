@@ -2,6 +2,8 @@
 import logging
 from unittest import mock
 
+import threading
+
 import pytest
 import requests
 
@@ -176,6 +178,7 @@ def _breaker_client():
     from shadow import bedrock_client as bc
     c = bc.BedrockClient.__new__(bc.BedrockClient)
     c._model_id, c._failures, c._open_models, c._last_failure = "m", {}, {}, None
+    c._lock, c._thread = threading.Lock(), threading.local()
     return bc, c
 
 
@@ -251,7 +254,8 @@ def _guarded_client(seen):
     c = bc.BedrockClient.__new__(bc.BedrockClient)
     c._model_id, c._guardrail_id, c._guardrail_version = "m", "gr", "1"
     c._client, c._failures, c._open_models, c._last_failure = Client(), {}, {}, None
-    c._timeout_clients, c._default_timeout = {}, 240
+    c._timeout_clients, c._default_timeout, c._lock = {}, 240, threading.Lock()
+    c._thread = threading.local()
     return bc, c
 
 
@@ -325,3 +329,24 @@ def test_unfinished_turn_returns_no_answer(stop):
     _, c = _guarded_client({})
     c._client.converse = lambda **k: {"output": {"message": {"content": [{"text": "{}"}]}}, "stopReason": stop, "usage": {}}
     assert c.invoke_with_usage("sys", "p", json_schema={})[0] is None
+
+
+class _CountingLock:
+    def __init__(self):
+        self.entered = 0
+
+    def __enter__(self):
+        self.entered += 1
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_breaker_bookkeeping_runs_under_the_lock():
+    # Parallel Critic runs share one client; the failure count is a read-modify-write.
+    bc, c = _breaker_client()
+    c._lock, c._thread = _CountingLock(), threading.local()
+    c._record_failure("m", ValueError("x"))
+    c._record_success("m")
+    c._record_guardrail("m")
+    assert c._lock.entered == 3

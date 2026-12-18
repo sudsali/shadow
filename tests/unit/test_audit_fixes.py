@@ -40,7 +40,7 @@ def test_critic_that_errors_mid_run_fails_the_stage(monkeypatch):
 
     from types import SimpleNamespace
     out = main._run_critic_and_reporter(
-        cfg=SimpleNamespace(critic_model_id="c", agent_max_diff_chars=100_000), bedrock=None, tool_runner=None, critic_system="s", critic_caps=None, reporter_system="r",
+        cfg=SimpleNamespace(critic_model_id="c", agent_max_diff_chars=100_000, review_depth="fixed"), bedrock=None, tool_runner=None, critic_system="s", critic_caps=None, reporter_system="r",
         diff="d", title="t", body="b", investigator_text="ID: C1\nSTATUS: CONFIRMED",
         investigator_max_turns_reached=False, pipeline_deadline=None)
     assert out[1] is main.PipelineEvent.CRITIC_FAILED
@@ -52,7 +52,7 @@ def _critic_run(monkeypatch, results, fallback="fb", seconds_left=None):
     from types import SimpleNamespace
     calls = []
     monkeypatch.setattr(agent_loop, "run", lambda **k: calls.append(k["model_id"]) or results.pop(0))
-    cfg = SimpleNamespace(critic_model_id="c", critic_fallback_model_id=fallback, agent_max_diff_chars=100_000,
+    cfg = SimpleNamespace(critic_model_id="c", critic_fallback_model_id=fallback, agent_max_diff_chars=100_000, review_depth="fixed",
                           reporter_min_remaining_seconds=60)
     out = main._run_critic_and_reporter(
         cfg=cfg, bedrock=None, tool_runner=None, critic_system="s", critic_caps=None, reporter_system="r",
@@ -278,6 +278,26 @@ def test_timeout_client_is_reused_across_calls(monkeypatch):
     assert a is b and len(made) == 1
 
 
+def test_parallel_callers_share_one_timeout_client(monkeypatch):
+    import threading
+    import time
+    from shadow import bedrock_client as bc
+    made = []
+    monkeypatch.setattr(bc.boto3, "client", lambda *a, **k: made.append(1) or time.sleep(0.05) or object())
+
+    class Cfg:
+        bedrock_model_id, bedrock_timeout, guardrail_id, guardrail_version = "m", 240, "", ""
+    client = bc.BedrockClient(Cfg())
+    made.clear()
+    got = []
+    threads = [threading.Thread(target=lambda: got.append(client._client_for_timeout(100))) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert len(made) == 1 and len(got) == 8 and len({id(c) for c in got}) == 1
+
+
 def test_reporter_call_only_guards_the_pr_text():
     import inspect
     from shadow import bedrock_client as bc
@@ -291,7 +311,8 @@ def test_reporter_call_only_guards_the_pr_text():
     client = bc.BedrockClient.__new__(bc.BedrockClient)
     client._model_id, client._guardrail_id, client._guardrail_version = "m", "gr", "1"
     client._client, client._failures, client._open_models, client._last_failure = Client(), {}, {}, None
-    client._timeout_clients, client._default_timeout = {}, 240
+    client._timeout_clients, client._default_timeout, client._lock = {}, 240, __import__("threading").Lock()
+    client._thread = __import__("threading").local()
     notes = "x" * 30_000  # bigger than the ~25K guardContent cap
     untrusted = _format_pr_input("evil title", "evil body")
     client.invoke_with_usage("sys", notes, json_schema={}, untrusted_text=untrusted)
@@ -427,3 +448,54 @@ def test_fallback_reruns_when_enough_time_is_left(monkeypatch):
     _, calls = _critic_run(monkeypatch, [_filtered(), _filtered()], seconds_left=130)
     assert calls == ["c", "fb"]
 
+
+def test_throttle_flag_is_per_thread():
+    import threading
+    from botocore.exceptions import ClientError
+    from shadow import bedrock_client as bc
+    client = bc.BedrockClient.__new__(bc.BedrockClient)
+    client._failures, client._open_models, client._last_failure = {}, {}, None
+    client._lock, client._thread = threading.Lock(), threading.local()
+    client._record_failure("m", ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse"))
+    other = threading.Thread(target=lambda: client._record_success("m"))
+    other.start()
+    other.join(5)
+    assert client.this_thread_was_throttled() and not client.last_failure_was_throttle()
+
+
+def test_the_throttle_flag_follows_this_threads_latest_call():
+    import threading
+    from botocore.exceptions import ClientError
+    from shadow import bedrock_client as bc
+    client = bc.BedrockClient.__new__(bc.BedrockClient)
+    client._failures, client._open_models, client._last_failure = {}, {}, None
+    client._lock, client._thread = threading.Lock(), threading.local()
+    throttle = ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
+    seen = [client.this_thread_was_throttled()]
+    for record in (lambda: client._record_failure("m", throttle), lambda: client._record_success("m"),
+                   lambda: client._record_failure("m", throttle), lambda: client._record_guardrail("m"),
+                   lambda: client._record_failure("m", ValueError("x"))):
+        record()
+        seen.append(client.this_thread_was_throttled())
+    assert seen == [False, True, False, True, False, False]
+
+
+@pytest.mark.parametrize("own_last_throttled, breaker_cause_throttle", [(False, True), (True, False)])
+def test_a_call_the_breaker_skips_reports_the_breakers_cause(own_last_throttled, breaker_cause_throttle):
+    import threading
+    from botocore.exceptions import ClientError
+    from shadow import bedrock_client as bc
+    client = bc.BedrockClient.__new__(bc.BedrockClient)
+    client._failures, client._open_models, client._last_failure = {}, {}, None
+    client._lock, client._thread = threading.Lock(), threading.local()
+    throttle = ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
+    client._record_failure("m", throttle) if own_last_throttled else client._record_success("m")
+    other = threading.Thread(target=lambda: [client._record_failure("m", throttle if breaker_cause_throttle else ValueError("x"))
+                                             for _ in range(bc._CIRCUIT_BREAKER_THRESHOLD)])
+    other.start()
+    other.join()
+    assert client.converse_with_tools("s", [], [], model_id="m") is None
+    assert client.this_thread_was_throttled() is breaker_cause_throttle
+    client._thread.throttled = own_last_throttled
+    assert client.invoke_with_usage("s", "u", model_id="m") == (None, {})
+    assert client.this_thread_was_throttled() is breaker_cause_throttle

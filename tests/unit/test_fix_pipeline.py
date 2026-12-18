@@ -64,13 +64,13 @@ def pipeline(monkeypatch):
 
         def fake_run(**k):
             clock[0] += advance
-            return agent_loop.AgentResult(text=inv_text if k["agent_name"] == "investigator" else "verdicts")
+            return agent_loop.AgentResult(text=inv_text if k["agent_name"] == "investigator" else "VERDICT: C1 | UPHELD | read it")
         monkeypatch.setattr(agent_loop, "run", fake_run)
         cfg = SimpleNamespace(**{
             "escalate_label": "needs-human", "max_diff_for_review": 0, "max_files_for_review": 0,
             "agent_max_diff_chars": 100_000, "pipeline_wall_clock_seconds": 300, "bedrock_model_id": "inv",
             "critic_model_id": "crit", "reporter_model_id": "rep", "reporter_min_remaining_seconds": 0,
-            "review_profile": "precise", "per_file_max_files": 12, "codebase_test_dir": "",
+            "review_profile": "precise", "review_depth": "fixed", "per_file_max_files": 12, "codebase_test_dir": "",
             "event_after": "sha", "bot_name": "shadow", **cfg_over})
         main._run_agent_pipeline(
             cfg=cfg, gh=gh or _Gh(diff or _diff(1), files=[{"filename": "a"}]), bedrock=_Bedrock(reporter),
@@ -174,7 +174,7 @@ def test_budget_exhausted_before_any_file_escalates_as_per_file_deadline(pipelin
 def test_fully_reviewed_files_leave_no_investigator_error(monkeypatch):
     # A stray error would stop the Critic from being skipped and mislabel the run.
     monkeypatch.setattr(agent_loop, "run", lambda **k: agent_loop.AgentResult(text="t"))
-    cfg = SimpleNamespace(review_profile="maintainer", codebase_test_dir="", per_file_max_files=12, agent_max_diff_chars=100_000)
+    cfg = SimpleNamespace(review_profile="maintainer", review_depth="fixed", codebase_test_dir="", per_file_max_files=12, agent_max_diff_chars=100_000)
     result = main._run_investigator(cfg, _diff(3), user_prompt="u", pipeline_deadline=None)
     assert (result.error, result.reviewed, result.skipped) == (None, 3, 0)
 
@@ -183,13 +183,13 @@ def test_a_finished_file_does_not_hide_an_incomplete_one(monkeypatch):
     results = iter([agent_loop.AgentResult(text="t", error="content_filtered", incomplete="content_filtered"),
                     agent_loop.AgentResult(text="t", error="max_turns", commit_phase_ran=True)])
     monkeypatch.setattr(agent_loop, "run", lambda **k: next(results))
-    cfg = SimpleNamespace(review_profile="maintainer", codebase_test_dir="", per_file_max_files=12, agent_max_diff_chars=100_000)
+    cfg = SimpleNamespace(review_profile="maintainer", review_depth="fixed", codebase_test_dir="", per_file_max_files=12, agent_max_diff_chars=100_000)
     assert main._run_investigator(cfg, _diff(2), user_prompt="u", pipeline_deadline=None).incomplete == "content_filtered"
 
 def test_files_dropped_by_the_cap_are_not_a_deadline_hit(monkeypatch):
     # Only a real time cut-off is a per_file_deadline; a cap drop still skips files so the review is not clean.
     monkeypatch.setattr(agent_loop, "run", lambda **k: agent_loop.AgentResult(text="t"))
-    cfg = SimpleNamespace(review_profile="maintainer", codebase_test_dir="", per_file_max_files=2, agent_max_diff_chars=100_000)
+    cfg = SimpleNamespace(review_profile="maintainer", review_depth="fixed", codebase_test_dir="", per_file_max_files=2, agent_max_diff_chars=100_000)
     result = main._run_investigator(cfg, _diff(4), user_prompt="u", pipeline_deadline=None)
     assert (result.error, result.reviewed, result.skipped) == (None, 2, 2)
 

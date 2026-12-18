@@ -491,3 +491,16 @@ def test_env_critic_fallback_beats_yaml_and_is_scrubbed(monkeypatch):
         monkeypatch.setenv("BEDROCK_CRITIC_FALLBACK_MODEL_ID", " us.anthropic.claude-opus-4-8` ")
         from shadow.config import Config
         assert Config().critic_fallback_model_id == "us.anthropic.claude-opus-4-8"
+
+
+def test_zero_per_finding_critic_limits_mean_the_default(monkeypatch):
+    _set_required_env(monkeypatch)
+    for name in ("BOT_CRITIC_FINDING_MAX_TOOL_CALLS", "BOT_CRITIC_FINDING_MAX_TURNS", "BOT_CRITIC_MAX_FINDINGS",
+                 "BOT_CRITIC_PARALLELISM"):
+        monkeypatch.setenv(name, "0")
+    with tempfile.TemporaryDirectory() as tmp:
+        monkeypatch.setenv("SHADOW_REPO_ROOT", tmp)
+        from shadow.config import Config
+        cfg = Config()
+        assert (cfg.critic_finding_max_tool_calls, cfg.critic_finding_max_turns, cfg.critic_max_findings,
+                cfg.critic_parallelism) == (6, 4, 24, 1)

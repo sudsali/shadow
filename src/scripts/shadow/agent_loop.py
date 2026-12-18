@@ -42,6 +42,7 @@ class AgentResult:
     error: Optional[str] = None
     incomplete: Optional[str] = None  # error label when the run ended early without a commit phase
     model_id: Optional[str] = None  # set only when a fallback model produced this result
+    unverified: int = 0  # candidate findings without a checked verdict; nonzero blocks the clean marker
     tool_trace: List[Dict[str, Any]] = field(default_factory=list)
 
 

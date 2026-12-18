@@ -29,7 +29,7 @@ Each comment carries a collapsed `<details>` block — the **Refutation Trail** 
 
 Inline comments cover the full line range a finding is about, and overlapping findings on the same lines are merged into the most severe one.
 
-If the Critic overturns every finding, the bot still posts a single `<!-- {bot.name}:clean -->`-marked confirmation so you can see the review ran. (Default `<!-- shadow:clean -->`; renamed if you set `bot.name` in `.shadow.yml`.)
+If the Critic checks and overturns every finding, the bot still posts a single `<!-- {bot.name}:clean -->`-marked confirmation so you can see the review ran. (Default `<!-- shadow:clean -->`; renamed if you set `bot.name` in `.shadow.yml`.) A review that skipped files or left possible issues unverified (no verdict, a verdict given because the budget ran out, or a finding the parser could not read) says so (`Possible issues left unverified: N.`) and never carries the marker.
 
 ### 2. Issue triage
 
@@ -204,6 +204,7 @@ review:
                                     # changed source file (tests and docs skipped), keeps a finding unless the
                                     # Critic finds code that disproves it, and posts only BUG and EDGE_CASE
                                     # findings plus DESIGN at confidence 8 or higher.
+  depth: fixed                      # fixed (default) | adaptive (maintainer profile only; see BOT_REVIEW_DEPTH).
 
 # Override per-stage models if you want a different cost/quality trade-off.
 # Env vars BEDROCK_MODEL_ID / BEDROCK_REPORTER_MODEL_ID / BEDROCK_CRITIC_MODEL_ID /
@@ -229,6 +230,7 @@ GitHub doesn't pass a caller's `env:` block to a reusable workflow. Under `shado
 | `BOT_AGENT_MAX_DIFF_CHARS` | `200000` | Per-agent diff truncation limit. |
 | `BOT_PIPELINE_WALL_CLOCK_S` | `480` (`780` under the maintainer profile) | Total agent-pipeline wall-clock budget. Per-file loops stop starting when less than 240s remains, so the Critic and Reporter still run. |
 | `BOT_REVIEW_PROFILE` | `precise` | `precise` or `maintainer` (also `.shadow.yml` `review.profile`). The maintainer profile swaps the Critic, Critic commit and Reporter prompts. With bring-your-own prompts it reads `<name>-maintainer-prompt` secrets for those stages (for example `my-bot/pr-critic-maintainer-prompt`), never your base secrets for those stages. If you set a prompt prefix (`SM_*`) and the maintainer secret for the Critic or Reporter is missing, the review escalates instead of running the bundled prompt; with no prefix set it uses the bundled maintainer prompts. |
+| `BOT_REVIEW_DEPTH` | `fixed` | `fixed` or `adaptive` (also `.shadow.yml` `review.depth`); `adaptive` needs the maintainer profile, and other profiles run `fixed`. It runs one small Critic per candidate finding in parallel, lets a finding its own Critic upheld after checking clear the Reporter's confidence cut, and gives each file one Investigator tool call per 25 changed lines (between the base budget and `BOT_INVESTIGATOR_FILE_MAX_TOOL_CALLS`, default `30`). Per-finding limits: `BOT_CRITIC_FINDING_MAX_TOOL_CALLS` (`6`), `BOT_CRITIC_FINDING_MAX_TURNS` (`4`); `BOT_CRITIC_MAX_FINDINGS` (`24`) caps the findings checked per review (the rest count as unverified) and `BOT_CRITIC_PARALLELISM` (`4`) the Critics run at once. These parallel Critics' grep accepts literal text and escapes, not groups, alternation or quantifiers. The reusable workflow does not forward these variables. |
 | `BOT_PER_FILE_MAX_FILES` | `12` | Maintainer profile: the most files that get their own Investigator loop (the largest diffs first). |
 | `BOT_REPORTER_MIN_REMAINING_S` | `60` | Reporter is pre-empted if less than this remains. |
 | `BOT_MAX_DIFF_FOR_REVIEW_CHARS` | `100000` | Pre-flight diff cap. Diff above this → ESCALATE before any Bedrock call. |

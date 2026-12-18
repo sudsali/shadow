@@ -14,6 +14,9 @@ Common fields (all optional; config.py reads the full set):
       critic: <model-id>            # default: matches investigator (must support tool use)
       critic_fallback: <model-id>   # default: Opus 4.8; reruns the Critic when its turn is content_filtered
       reporter: <model-id>          # default: built-in Haiku default
+    review:
+      profile: precise              # or maintainer
+      depth: fixed                  # or adaptive (maintainer only): per-finding Critic, per-file budgets by size
 
 """
 import logging

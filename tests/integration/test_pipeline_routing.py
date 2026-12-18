@@ -71,6 +71,11 @@ def test_throttled_bedrock_failures_skip(run, event):
     assert run("notes", (_crit(), event, []), throttled=True)["action"] == "SKIP"
 
 
+def test_a_throttled_verifier_skips_even_after_another_threads_success(run):
+    crit = _m().agent_loop.AgentResult(error=_m()._VERIFIER_THROTTLED)
+    assert run("notes", (crit, "CRITIC_FAILED", []), throttled=False)["action"] == "SKIP"
+
+
 def test_empty_investigator_escalates(run, monkeypatch):
     monkeypatch.setattr(_m(), "_bedrock_unavailable_reason", lambda b: "bedrock_unavailable")
     art = run("", None)
@@ -217,3 +222,18 @@ def test_metrics_name_the_fallback_model_that_produced_the_verdicts(run):
     crit = _m().agent_loop.AgentResult(text="verdicts", model_id="fallback-model")
     art = run("ID: C1\nSTATUS: CONFIRMED", (crit, None, []))
     assert art["metrics"]["critic"]["model_id"] == "fallback-model"
+
+
+def test_unverified_findings_block_the_clean_marker(run):
+    crit = _m().agent_loop.AgentResult(text="verdicts", unverified=3)
+    art = run("ID: C1\nSTATUS: CONFIRMED", (crit, None, []))
+    assert art["action"] == "RESPOND" and "<!-- shadow:clean -->" not in art["response"]
+    assert art["response"] == "No verified issues found. Possible issues left unverified: 3."
+    assert art["metrics"]["critic"]["unverified"] == 3
+
+
+def test_unverified_count_is_noted_beside_posted_findings(run):
+    finding = {"file": "a.py", "line": 1, "severity": "BUG", "comment": "c"}
+    crit = _m().agent_loop.AgentResult(text="verdicts", unverified=2)
+    art = run("ID: C1\nSTATUS: CONFIRMED", (crit, None, [finding]))
+    assert art["inline_comments"] and art["response"] == "Possible issues left unverified: 2."

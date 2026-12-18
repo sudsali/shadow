@@ -49,7 +49,7 @@ Bias OVERTURNED only when you read code that refutes the claim.
 Allocate your tool budget in this order:
 1. CONFIRMED findings first — verify them all before touching UNVERIFIED.
 2. UNVERIFIED findings second — only after every CONFIRMED has a verdict.
-3. If you cannot reach UNVERIFIED findings within budget, default them to OVERTURNED with rationale "insufficient critic budget; not investigated." CONFIRMED findings you could not check default to UPHELD.
+3. If you cannot reach UNVERIFIED findings within budget, default them to OVERTURNED with rationale "insufficient critic budget; not investigated." CONFIRMED findings you could not check default to UPHELD with rationale "not checked within budget."
 
 Per-finding budget: aim for ≤2 tool calls per CONFIRMED verdict; up to 4 per UNVERIFIED (you are completing investigation, not just checking).
 </budget_priority>

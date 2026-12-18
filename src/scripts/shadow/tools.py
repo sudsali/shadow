@@ -58,7 +58,8 @@ TOOL_SPECS = [
             "description": (
                 "Search for a regex pattern across the codebase. Returns matching "
                 "lines as 'path:line:text'. Use to find references to a symbol, "
-                "method, type parameter, or any specific identifier across files."
+                "method, type parameter, or any specific identifier across files. "
+                "If it returns an ERROR saying regex syntax is limited, retry with literal text."
             ),
             "inputSchema": {
                 "json": {
@@ -246,11 +247,13 @@ def _infer_test_dir(repo_root, src_dir, configured_test_dir=""):
 
 # Any repeated group, e.g. (a+)+ or (a|aa)*, can backtrack exponentially. grep patterns rarely need one.
 _REDOS_PATTERN = re.compile(r"\)[*+{]")
-# Backstop for polynomial patterns like a*a*a*b when the timer below cannot be armed (off the main thread).
+# Backstop for polynomial patterns like a*a*a*b where the timer below is unavailable (no setitimer).
 _MAX_GREP_LINE_CHARS = 1000
 # Per-file and per-call regex time; a few stars like .*.*.*.*Z already take seconds on one short line.
 _GREP_FILE_SECONDS = 1.0
 _GREP_CALL_SECONDS = 30.0
+# Off the main thread no timer can stop a slow match, so only syntax that cannot backtrack may run.
+_BACKTRACKING_SYNTAX = re.compile(r"[|()*+?{]")
 
 
 class _RegexTimeout(Exception):
@@ -313,14 +316,18 @@ def _file_matches(regex, path, rel, limit, budget):
 def grep_codebase(pattern, path_glob, repo_root, src_dir, default_ext, deadline=None):
     """Return matching 'path:line:text' lines (path_glob shapes: see _resolve_grep_scope).
 
-    Rejects repeated groups like (a+)+, skips very long lines and times out slow patterns (ReDoS);
-    a deadline hit returns partial matches.
+    Rejects repeated groups like (a+)+, skips very long lines and times out slow patterns (ReDoS); off the
+    main thread it accepts only patterns that cannot backtrack. A deadline hit returns partial matches.
     """
     if not pattern or not isinstance(pattern, str):
         return "ERROR: pattern must be a non-empty string"
     if len(pattern) > 1000:
         return "ERROR: pattern too long (>1000 chars)"
-    if _REDOS_PATTERN.search(pattern):
+    if threading.current_thread() is not threading.main_thread():
+        if _BACKTRACKING_SYNTAX.search(re.sub(r"\\.", "", pattern)):
+            return ("ERROR: regex syntax is limited here: use literal text and escapes like \\b \\. \\(; "
+                    "groups, alternation (|) and quantifiers (* + ? {}) are not supported")
+    elif _REDOS_PATTERN.search(pattern):
         return "ERROR: repeated groups like (...)+ are not supported (ReDoS risk)"
     try:
         regex = re.compile(pattern)
@@ -728,6 +735,10 @@ class ToolRunner:
         self._cfg = cfg
         self._repo_root = repo_root
         self._pipeline_deadline = pipeline_deadline
+
+    def with_deadline(self, deadline):
+        """A runner whose walks stop at `deadline`, for a caller with less time than the pipeline."""
+        return ToolRunner(self._cfg, self._repo_root, pipeline_deadline=deadline)
 
     def run(self, name, args):
         """Execute a tool call. Returns a string. Never raises."""

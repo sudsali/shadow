@@ -17,6 +17,8 @@ import sys
 import time
 import unicodedata
 import uuid
+import dataclasses
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from .config import Config, _DEFAULT_MODEL, _DEFAULT_REPORTER_MODEL, _scrub_model_id
@@ -93,6 +95,8 @@ def _load_schema(name):
 ISSUE_RESPONSE_SCHEMA = _load_schema("issue_response.json")
 PR_REVIEW_SCHEMA = _load_schema("pr_review_response.json")
 FOLLOWUP_SCHEMA = _load_schema("followup_response.json")
+# Room for one analysis entry per finding on a big PR; a reply cut off at the cap posts nothing.
+_REPORTER_MAX_TOKENS = 32000
 
 
 def _str_field(val):
@@ -970,18 +974,18 @@ def _clamp(value, lo, hi):
 
 
 # Tolerates markdown bold and a missing colon so a bolded marker doesn't silently drop the finding.
-_STATUS_CONFIRMED_RE = re.compile(
-    r"STATUS\s*:?\s*\**\s*CONFIRMED",
+_STATUS_CANDIDATE_RE = re.compile(
+    r"STATUS[*`]*\s*:?[\s*`]*(?:CONFIRMED|UNVERIFIED)",
     re.IGNORECASE,
 )
 
 
-def _has_confirmed_findings(notes):
-    """True if the Investigator notes contain a STATUS ... CONFIRMED marker (see _STATUS_CONFIRMED_RE)."""
+def _has_candidate_findings(notes):
+    """True if the Investigator notes hold a CONFIRMED or UNVERIFIED finding, both of which the Critic must check."""
     if not notes:
         return False
     # A file path in a `## Scope:` header is attacker-chosen text, not a finding.
-    return _STATUS_CONFIRMED_RE.search(re.sub(r"(?m)^## Scope: .*$", "", notes)) is not None
+    return _STATUS_CANDIDATE_RE.search(re.sub(r"(?m)^## Scope: .*$", "", notes)) is not None
 
 
 def _is_postable(c):
@@ -1199,7 +1203,8 @@ def _run_agent_pipeline(*, cfg, gh, bedrock, number, title, body, html_url, item
     # Escalate, never post "no issues", while confirmed findings may exist; a throttle SKIPs for rerun.
     if pipeline_event in _ESCALATE_EVENTS:
         bedrock_failure_events = {PipelineEvent.CRITIC_FAILED, PipelineEvent.REPORTER_FAILED}
-        if pipeline_event in bedrock_failure_events and _bedrock_throttled(bedrock):
+        throttled = _bedrock_throttled(bedrock) or bool(crit_result and crit_result.error == _VERIFIER_THROTTLED)
+        if pipeline_event in bedrock_failure_events and throttled:
             _write_artifact_pipeline(
                 **artifact_kwargs, action="SKIP", reason="throttled",
                 inline_comments=[], response="",
@@ -1240,12 +1245,15 @@ def _run_agent_pipeline(*, cfg, gh, bedrock, number, title, body, html_url, item
         return
 
     skipped = getattr(inv_result, "skipped", 0)
-    partial_note = (f"No issues found in the source files reviewed ({inv_result.reviewed}). "
-                    f"Source files not reviewed: {skipped}.") if skipped else ""
+    unverified = crit_result.unverified if crit_result else 0
+    gaps = " ".join(filter(None, [skipped and f"Source files not reviewed: {skipped}.",
+                                  unverified and f"Possible issues left unverified: {unverified}."]))
+    lead = f"No issues found in the source files reviewed ({inv_result.reviewed}). " if skipped else "No verified issues found. "
+    partial_note = lead + gaps if gaps else ""
     response = _build_clean_response(gh, head_sha, rep_inline_comments, cfg.bot_name,
                                      incremental=bool(incremental_files), partial_note=partial_note)
-    if rep_inline_comments and skipped:
-        response = f"Source files not reviewed: {skipped}."
+    if rep_inline_comments and gaps:
+        response = gaps
 
     _write_artifact_pipeline(
         **artifact_kwargs, action="RESPOND", reason=None,
@@ -1387,6 +1395,13 @@ class _ChunkedResult(agent_loop.AgentResult):
     skipped: int = 0
 
 
+def _file_caps(caps, chunk, ceiling):
+    """Scale a file's tool budget with its changed lines so a large file is not checked like a small one."""
+    changed = sum(1 for line in chunk.splitlines() if line[:1] in ("+", "-") and not line.startswith(("+++", "---")))
+    return dataclasses.replace(caps, max_tool_calls=_clamp(changed // 25, caps.max_tool_calls,
+                                                           max(ceiling, caps.max_tool_calls)))
+
+
 def _run_investigator(cfg, diff, **run_kwargs):
     """One Investigator loop, or under the maintainer profile one loop per product file, merged
     into a single result so the Critic sees every file's findings."""
@@ -1394,7 +1409,10 @@ def _run_investigator(cfg, diff, **run_kwargs):
     if cfg.review_profile == "maintainer":
         chunks = _diff_file_chunks(diff, cfg.codebase_test_dir, cfg.per_file_max_files)
         dropped = len(_diff_file_chunks(diff, cfg.codebase_test_dir, sys.maxsize)) - len(chunks)
+    sized = cfg.review_depth == "adaptive" and run_kwargs.get("caps") is not None
     if len(chunks) <= 1:
+        if chunks and sized:
+            run_kwargs = dict(run_kwargs, caps=_file_caps(run_kwargs["caps"], chunks[0][1], cfg.investigator_file_max_tool_calls))
         return agent_loop.run(**run_kwargs)
     paths = [path for path, _ in chunks]
     deadline = run_kwargs.get("pipeline_deadline")
@@ -1405,10 +1423,13 @@ def _run_investigator(cfg, diff, **run_kwargs):
             break
         merged.reviewed = n
         others = ", ".join(p for p in paths if p != path)
-        result = agent_loop.run(**dict(run_kwargs, user_prompt=(
-            f"Investigate only {_clean_code(path)}. The PR also changes: {_clean_code(others)}.\n<diff>\n{_truncate_diff_for_user_prompt(_clean_code(chunk), cfg.agent_max_diff_chars)}\n</diff>")))
+        file_kwargs = dict(run_kwargs, user_prompt=(
+            f"Investigate only {_clean_code(path)}. The PR also changes: {_clean_code(others)}.\n<diff>\n{_truncate_diff_for_user_prompt(_clean_code(chunk), cfg.agent_max_diff_chars)}\n</diff>"))
+        if sized:
+            file_kwargs["caps"] = _file_caps(run_kwargs["caps"], chunk, cfg.investigator_file_max_tool_calls)
+        result = agent_loop.run(**file_kwargs)
         if result.text:
-            texts.append(f"## Scope: {_clean_code(path)}\n" + re.sub(r"(\bID\s*:\s*\**\s*)(\w+)", rf"\1F{n}-\2", result.text))
+            texts.append(f"## Scope: {_clean_code(path)}\n" + re.sub(r"(\bID\**\s*:[\s*`]*)(\w+)", rf"\1F{n}-\2", result.text))
         for attr in ("turns", "tool_calls", "tool_output_chars", "input_tokens", "output_tokens",
                      "cache_read_tokens", "cache_write_tokens"):
             setattr(merged, attr, getattr(merged, attr) + getattr(result, attr))
@@ -1457,15 +1478,186 @@ def _apply_severity_floor(comments, investigator_text):
     return kept
 
 
+def _run_critic(cfg, critic_kwargs, pipeline_deadline):
+    """One Critic loop, rerun once on the fallback model when its turn ends content_filtered."""
+    crit_result = agent_loop.run(**critic_kwargs)
+    model_id = critic_kwargs.get("model_id") or cfg.critic_model_id
+    # Rerun from the start: reasoning blocks are bound to the model that wrote them, and replaying them to another can fail.
+    if crit_result.incomplete == "content_filtered" and cfg.critic_fallback_model_id != model_id:
+        left = None if pipeline_deadline is None else pipeline_deadline - time.monotonic()
+        if left is not None and left < _CRITIC_FALLBACK_MIN_SECONDS + cfg.reporter_min_remaining_seconds:
+            logger.warning("Critic turn filtered with %ds left; no time for the fallback", left)
+            crit_result.error = "content_filtered; no time left for the fallback"
+        else:
+            logger.warning("Critic turn filtered on %s; rerunning on %s", model_id, cfg.critic_fallback_model_id)
+            filtered = crit_result
+            crit_result = agent_loop.run(**dict(critic_kwargs, model_id=cfg.critic_fallback_model_id))
+            crit_result.model_id = cfg.critic_fallback_model_id
+            crit_result.tool_trace = filtered.tool_trace + crit_result.tool_trace
+            # shortcut: the filtered attempt is priced at the fallback model's rate; split the stage if it ever matters.
+            _add_counters(crit_result, filtered)
+    return crit_result
+
+
+_COUNTER_ATTRS = ("turns", "tool_calls", "tool_output_chars",
+                  "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+
+
+def _add_counters(into, other):
+    for attr in _COUNTER_ATTRS:
+        setattr(into, attr, getattr(into, attr) + getattr(other, attr))
+
+
+_BLOCK_START_RE = re.compile(r"(?m)^(?=\**ID\**\s*:)|^(?=## Scope: )")
+_STATUS_RE = re.compile(r"^[ \t>*`-]*STATUS[*`]*\s*:?[ \t*`]*(CONFIRMED|DISPROVED|UNVERIFIED)\b", re.M | re.I)
+# A one-line finding the block parser does not read, e.g. `- ID: C1 | STATUS: CONFIRMED`; upper-case keys, as extra STATUS lines.
+_INLINE_CANDIDATE_RE = re.compile(
+    r"^[ \t>*`-]*\**ID\**\s*:[\s*`]*([^`\s*|,;]+)[^\n]*?STATUS[*`]*\s*:?[ \t*`]*(?i:CONFIRMED|UNVERIFIED)\b", re.M)
+_CANDIDATE_STATUSES = ("CONFIRMED", "UNVERIFIED")
+# Set on the merged verifier result so the run SKIPs for a rerun, as a throttled single Critic does.
+_VERIFIER_THROTTLED = "verifier throttled"
+# Budget-default rationales, as the Critic prompts prescribe or a model paraphrases them; a false match fails closed (unverified, not raised).
+_UNCHECKED_RATIONALE_RE = re.compile(
+    r"\b(?:within|out of|insufficient|beyond)(?: \w+){0,2} budget\b|\bbudget(?: was| is)? (?:exhaust|ran out|spent|used up)"
+    r"|not investigated", re.I)
+
+
+def _parse_block(part):
+    """One finding block as a dict (id, status, file, confidence, text), or None without an ID and a STATUS."""
+    fields = dict((k, v) for k, v in reversed(_BLOCK_FIELD_RE.findall(part)))
+    status = _STATUS_RE.search(part)
+    if "ID" not in fields or not status:
+        return None
+    conf = re.match(r"\d+", fields.get("CONFIDENCE", ""))
+    return {"id": fields["ID"], "status": status.group(1).upper(), "file": fields.get("FILE", ""),
+            "confidence": int(conf.group(0)) if conf else 0, "text": part.strip()}
+
+
+def _verdict_for(finding_id, critic_text):
+    """The Critic's last verdict on one finding, so a final verdict overrides a tentative one."""
+    found = re.findall(rf"(?m)^[ \t>*`-]*(?:\d+[.)][ \t>*`-]*)?VERDICT[*`]*\s*:[\s*`]*{re.escape(finding_id)}[*`]*\s*[|:\u2014\u2013-]\s*[*`]*\s*(UPHELD|OVERTURNED)\b[*`]*([^\n]*)",
+                       critic_text or "", re.I)
+    return (found[-1][0].upper(), found[-1][1]) if found else (None, "")
+
+
+def _candidates(investigator_text):
+    """CONFIRMED or UNVERIFIED blocks, the final block per ID, and how many candidate STATUS markers no block holds."""
+    blocks, inline, unparsed, parsed = {}, set(), 0, False
+    for part in _BLOCK_START_RE.split(investigator_text or ""):
+        # A block owns its first STATUS line; a later upper-case one (not quoted code) belongs to a block the parser missed.
+        statuses = list(_STATUS_RE.finditer(part))
+        block = _parse_block(part)
+        if block:
+            statuses, parsed = statuses[1:], True
+            if block["status"] in _CANDIDATE_STATUSES:
+                blocks[block["id"]] = block
+            else:
+                blocks.pop(block["id"], None)
+        inline.update(_INLINE_CANDIDATE_RE.findall(part))
+        unparsed += sum("STATUS" in m.group(0) and m.group(1).upper() in _CANDIDATE_STATUSES for m in statuses)
+    missed = unparsed + len(inline - blocks.keys())  # a recap line of a parsed block is not a miss
+    # The Critic gate saw a candidate in notes the parser could not read at all.
+    if not parsed and not missed and _has_candidate_findings(investigator_text or ""):
+        missed = 1
+    return list(blocks.values()), missed
+
+
+def _count_unchecked(investigator_text, critic_text):
+    """Candidate findings with no verdict or a budget-default verdict (upheld or overturned), plus unparsed ones."""
+    blocks, n = _candidates(investigator_text)
+    for b in blocks:
+        verdict, rationale = _verdict_for(b["id"], critic_text)
+        if verdict is None or _UNCHECKED_RATIONALE_RE.search(rationale):
+            n += 1
+    return n
+
+
+def _verify_each_finding(cfg, critic_kwargs, investigator_text, diff, pipeline_deadline):
+    """Adaptive depth: one small Critic loop per candidate finding, run in parallel, so checking grows with the PR.
+    Returns the merged result and the IDs upheld after at least one tool call that did not error."""
+    candidates, unparsed = _candidates(investigator_text)
+    candidates.sort(key=lambda b: (b["status"] != "CONFIRMED", -b["confidence"]))
+    selected = candidates[:cfg.critic_max_findings]
+    chunks = dict(_diff_file_chunks(diff, cfg.codebase_test_dir, sys.maxsize))
+    caps = critic_kwargs["caps"]
+    if caps is not None:
+        caps = dataclasses.replace(caps, max_turns=cfg.critic_finding_max_turns,
+                                   max_tool_calls=cfg.critic_finding_max_tool_calls)
+
+    # Verifiers stop a call's margin before the Reporter's reserve: an in-flight call can return just past its deadline.
+    verifier_deadline = None if pipeline_deadline is None else (
+        pipeline_deadline - cfg.reporter_min_remaining_seconds - agent_loop._MIN_CALL_SECONDS)
+    runner = critic_kwargs.get("tool_runner")
+    if runner is not None and verifier_deadline is not None:
+        runner = runner.with_deadline(verifier_deadline)
+
+    def verify(block):
+        if verifier_deadline is not None and verifier_deadline - time.monotonic() < _CRITIC_FALLBACK_MIN_SECONDS:
+            return None, False
+        file_diff = chunks.get(_canonicalize_path(block["file"])) or diff
+        notes = _neutralize_struct_tags(block["text"], openers=False)
+        prompt = (f"<investigator_notes>\n{notes}\n</investigator_notes>\n"
+                  f"<diff>\n{_truncate_diff_for_user_prompt(file_diff, cfg.agent_max_diff_chars)}\n</diff>")
+        result = _run_critic(cfg, dict(critic_kwargs, user_prompt=prompt, caps=caps, pipeline_deadline=verifier_deadline,
+                                       tool_runner=runner), pipeline_deadline)
+        # Read on this thread: the shared last-failure record belongs to whichever thread wrote last.
+        return result, critic_kwargs["bedrock_client"].this_thread_was_throttled()
+
+    with ThreadPoolExecutor(max_workers=cfg.critic_parallelism) as pool:
+        results = list(pool.map(verify, selected))
+    merged = agent_loop.AgentResult(unverified=len(candidates) - len(selected) + unparsed)
+    texts, verified, answered = [], set(), set()
+    for block, (r, throttled) in zip(selected, results):
+        verdict, rationale = _verdict_for(block["id"], r.text if r else "")
+        if r is not None:
+            _add_counters(merged, r)
+            merged.tool_trace += r.tool_trace
+            # shortcut: one fallback run prices the whole stage at the fallback rate; split per model if cost reports need it.
+            merged.model_id = merged.model_id or r.model_id
+        if r is not None and r.incomplete and throttled:
+            merged.error = _VERIFIER_THROTTLED
+        # A run that ended early without its commit phase may hold only a tentative verdict.
+        if verdict is None or r.incomplete:
+            merged.unverified += 1
+            continue
+        unchecked = bool(_UNCHECKED_RATIONALE_RE.search(rationale))
+        merged.unverified += unchecked
+        # One line per finding with its exact ID, so the Reporter reads the verdict the code counted.
+        texts.append(f"VERDICT: {block['id']} | {verdict}{rationale}")
+        answered.add(block["id"])
+        if verdict == "UPHELD" and not unchecked and any(not t["result_summary"].startswith("ERROR") for t in r.tool_trace):
+            verified.add(block["id"])
+    if texts:  # as the maintainer Critic prompt says, a CONFIRMED finding left unchecked defaults to UPHELD
+        texts += [f"VERDICT: {b['id']} | UPHELD | not checked within budget"
+                  for b in candidates if b["status"] == "CONFIRMED" and b["id"] not in answered]
+    merged.text = "" if merged.error else "\n".join(texts)
+    return merged, verified
+
+
+def _raise_verified_confidence(investigator_text, verified_ids):
+    """A finding its own Critic upheld after checking clears the maintainer Reporter's pre-verification confidence cut."""
+    if not verified_ids:
+        return investigator_text
+    out = []
+    for part in _BLOCK_START_RE.split(investigator_text or ""):
+        fields = dict((k, v) for k, v in reversed(_BLOCK_FIELD_RE.findall(part)))
+        if fields.get("ID") in verified_ids:
+            # shortcut: hard-codes the bundled maintainer Reporter's cut of 6; read it from config once custom Reporter prompts use another cut.
+            part = re.sub(r"^(\**CONFIDENCE\**\s*:[\s*`]*)(\d+)",
+                          lambda m: m.group(1) + str(max(int(m.group(2)), 6)), part, count=1, flags=re.M)
+        out.append(part)
+    return "".join(out)
+
+
 def _run_critic_and_reporter(*, cfg, bedrock, tool_runner, critic_system, critic_caps,
                               reporter_system, diff, title, body, investigator_text,
                               investigator_max_turns_reached=False,
                               pipeline_deadline=None):
     """Return (crit_result, pipeline_event, inline_comments, reporter_metrics); pipeline_event is None on success.
-    Skips to NO_CONFIRMED_FINDINGS only if the Investigator also finished within budget."""
+    Skips to NO_CONFIRMED_FINDINGS only with no candidate finding and an Investigator that finished within budget."""
     skipped_metrics = _empty_stage_metrics()
 
-    if (not _has_confirmed_findings(investigator_text)
+    if (not _has_candidate_findings(investigator_text)
             and not investigator_max_turns_reached):
         return None, PipelineEvent.NO_CONFIRMED_FINDINGS, [], skipped_metrics
 
@@ -1488,23 +1680,12 @@ def _run_critic_and_reporter(*, cfg, bedrock, tool_runner, critic_system, critic
         commit_phase_user_prompt=prompts.get_pr_critic_commit_prompt() or None,
         model_id=cfg.critic_model_id,
     )
-    crit_result = agent_loop.run(**critic_kwargs)
-    # Rerun from the start: reasoning blocks are bound to the model that wrote them, and replaying them to another can fail.
-    if crit_result.incomplete == "content_filtered" and cfg.critic_fallback_model_id != cfg.critic_model_id:
-        left = None if pipeline_deadline is None else pipeline_deadline - time.monotonic()
-        if left is not None and left < _CRITIC_FALLBACK_MIN_SECONDS + cfg.reporter_min_remaining_seconds:
-            logger.warning("Critic turn filtered with %ds left; no time for the fallback", left)
-            crit_result.error = "content_filtered; no time left for the fallback"
-        else:
-            logger.warning("Critic turn filtered on %s; rerunning on %s", cfg.critic_model_id, cfg.critic_fallback_model_id)
-            filtered = crit_result
-            crit_result = agent_loop.run(**dict(critic_kwargs, model_id=cfg.critic_fallback_model_id))
-            crit_result.model_id = cfg.critic_fallback_model_id
-            crit_result.tool_trace = filtered.tool_trace + crit_result.tool_trace
-            # shortcut: the filtered attempt is priced at the fallback model's rate; split the stage if it ever matters.
-            for attr in ("turns", "tool_calls", "tool_output_chars",
-                         "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
-                setattr(crit_result, attr, getattr(crit_result, attr) + getattr(filtered, attr))
+    if cfg.review_depth == "adaptive" and _candidates(investigator_text)[0]:
+        crit_result, verified = _verify_each_finding(cfg, critic_kwargs, investigator_text, diff, pipeline_deadline)
+        safe_notes = _neutralize_struct_tags(_raise_verified_confidence(investigator_text, verified), openers=False)
+    else:
+        crit_result = _run_critic(cfg, critic_kwargs, pipeline_deadline)
+        crit_result.unverified = _count_unchecked(investigator_text, crit_result.text)
 
     if not crit_result.text or (crit_result.error and not crit_result.commit_phase_ran):
         skipped_metrics["skip_reason"] = PipelineEvent.CRITIC_FAILED.value
@@ -1528,7 +1709,7 @@ def _run_critic_and_reporter(*, cfg, bedrock, tool_runner, critic_system, critic
         reporter_timeout = max(1, int(remaining))
 
     raw, usage = bedrock.invoke_with_usage(
-        reporter_system, reporter_user, max_tokens=8000, json_schema=PR_REVIEW_SCHEMA,
+        reporter_system, reporter_user, max_tokens=_REPORTER_MAX_TOKENS, json_schema=PR_REVIEW_SCHEMA,
         timeout_seconds=reporter_timeout, model_id=cfg.reporter_model_id,
         untrusted_text=_format_pr_input(title, body),
     )
@@ -1656,6 +1837,7 @@ def _empty_stage_metrics():
         "commit_phase_ran": False,
         "error": None,
         "parse_failed": False,
+        "unverified": 0,
         "model_id": None,
     }
 
@@ -1674,6 +1856,7 @@ def _agent_metrics(r, model_id=None):
         "max_turns_reached": r.max_turns_reached,
         "commit_phase_ran": r.commit_phase_ran,
         "error": r.error,
+        "unverified": r.unverified,
         "model_id": model_id,
     })
     return metrics

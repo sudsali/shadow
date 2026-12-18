@@ -1,4 +1,5 @@
 import logging
+import threading
 import time
 from typing import Optional, Tuple
 
@@ -61,6 +62,9 @@ class BedrockClient:
         # (model_id, exception_class_name, monotonic_timestamp, is_throttle) or None.
         self._last_failure = None
         self._timeout_clients = {}
+        # Parallel Critic runs share this client: breaker bookkeeping and the timeout-client cache are read-modify-writes.
+        self._lock = threading.Lock()
+        self._thread = threading.local()
 
     def _client_for_timeout(self, timeout_seconds):
         """Return a client whose read_timeout is at most timeout_seconds, with a single attempt."""
@@ -70,18 +74,19 @@ class BedrockClient:
         timeout_seconds = max(1, min(timeout_seconds, self._default_timeout))  # botocore rejects 0
         # Whole-second buckets so a shrinking budget reuses a client instead of rebuilding one per turn.
         bucket = int(timeout_seconds)
-        cached = self._timeout_clients.get(bucket)
-        if cached is not None:
-            return cached
-        client = boto3.client(
-            "bedrock-runtime",
-            config=BotoConfig(
-                read_timeout=bucket,
-                connect_timeout=bucket,
-                retries={"max_attempts": 1, "mode": "standard"},
-            ),
-        )
-        self._timeout_clients[bucket] = client
+        # boto3's default session is not thread-safe, so clients are also built under the lock.
+        with self._lock:
+            client = self._timeout_clients.get(bucket)
+            if client is None:
+                client = boto3.client(
+                    "bedrock-runtime",
+                    config=BotoConfig(
+                        read_timeout=bucket,
+                        connect_timeout=bucket,
+                        retries={"max_attempts": 1, "mode": "standard"},
+                    ),
+                )
+                self._timeout_clients[bucket] = client
         return client
 
     def is_model_available(self, model_id):
@@ -89,35 +94,49 @@ class BedrockClient:
         opened = self._open_models.get(model_id or self._model_id)
         return opened is None or time.monotonic() - opened >= _CIRCUIT_BREAKER_COOLDOWN_SECONDS
 
+    def _breaker_skips(self, model_id):
+        if self.is_model_available(model_id):
+            return False
+        logger.warning("Circuit breaker open for %s, skipping", model_id)
+        # A skipped call has no outcome of its own, so it takes the breaker's cause rather than this thread's last call.
+        self._thread.throttled = self.last_failure_was_throttle()
+        return True
+
     def _record_success(self, model_id):
-        self._failures[model_id] = 0
-        self._open_models.pop(model_id, None)
-        # Stale throttle attribution would turn a later empty result into a SKIP that needed to ESCALATE.
-        self._last_failure = None
+        self._thread.throttled = False
+        with self._lock:
+            self._failures[model_id] = 0
+            self._open_models.pop(model_id, None)
+            # Stale throttle attribution would turn a later empty result into a SKIP that needed to ESCALATE.
+            self._last_failure = None
 
     def _record_failure(self, model_id, exc):
-        n = self._failures.get(model_id, 0) + 1
-        self._failures[model_id] = n
-        self._last_failure = (
-            model_id,
-            type(exc).__name__,
-            time.monotonic(),
-            _is_throttling_error(exc),
-        )
+        self._thread.throttled = _is_throttling_error(exc)
+        with self._lock:
+            n = self._failures.get(model_id, 0) + 1
+            self._failures[model_id] = n
+            self._last_failure = (
+                model_id,
+                type(exc).__name__,
+                time.monotonic(),
+                _is_throttling_error(exc),
+            )
+            if n >= _CIRCUIT_BREAKER_THRESHOLD:
+                self._open_models[model_id] = time.monotonic()
         logger.error(
             f"Bedrock failed for {model_id} ({n}/{_CIRCUIT_BREAKER_THRESHOLD}): {error_label(exc)}"
         )
-        if n >= _CIRCUIT_BREAKER_THRESHOLD:
-            self._open_models[model_id] = time.monotonic()
 
     def _record_guardrail(self, model_id):
         """Record a GuardrailIntervention as the last failure without counting it toward the breaker."""
-        self._last_failure = (
-            model_id,
-            "GuardrailIntervention",
-            time.monotonic(),
-            False,  # never a throttle
-        )
+        self._thread.throttled = False
+        with self._lock:
+            self._last_failure = (
+                model_id,
+                "GuardrailIntervention",
+                time.monotonic(),
+                False,  # never a throttle
+            )
 
     def last_failed_model(self) -> Optional[Tuple[str, str]]:
         """Return (model_id, exception_class_name) of the latest failure, or None; a success clears it."""
@@ -125,6 +144,10 @@ class BedrockClient:
             return None
         model_id, exc_name, _ts, _is_throttle = self._last_failure
         return (model_id, exc_name)
+
+    def this_thread_was_throttled(self) -> bool:
+        """True iff this thread's latest Bedrock call was throttled; another thread's success cannot clear it."""
+        return getattr(self._thread, "throttled", False)
 
     def last_failure_was_throttle(self) -> bool:
         """True iff the most recent failure was a throttle, so callers SKIP instead of escalating."""
@@ -149,8 +172,7 @@ class BedrockClient:
         untrusted_text, when set, is the only part sent as guardContent (cap ~25K) and must be
         the untrusted slice of user_prompt; without it the whole user_prompt is guarded."""
         effective_model = model_id or self._model_id
-        if not self.is_model_available(effective_model):
-            logger.warning("Circuit breaker open for %s, skipping", effective_model)
+        if self._breaker_skips(effective_model):
             return None, {}
         try:
             if self._guardrail_id and untrusted_text:
@@ -219,8 +241,7 @@ class BedrockClient:
         Keep tool_specs set whenever history holds toolUse/toolResult blocks (Bedrock validates them),
         and keep model_id fixed within one loop (switching invalidates the cache)."""
         effective_model = model_id or self._model_id
-        if not self.is_model_available(effective_model):
-            logger.warning("Circuit breaker open for %s, skipping", effective_model)
+        if self._breaker_skips(effective_model):
             return None
         try:
             wrapped_messages = self._wrap_first_user_for_guardrail(messages)

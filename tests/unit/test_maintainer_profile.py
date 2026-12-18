@@ -103,6 +103,7 @@ def test_diff_chunks_keep_largest_files_over_the_cap():
 class _Cfg:
     def __init__(self, profile):
         self.review_profile, self.codebase_test_dir, self.per_file_max_files = profile, "", 12
+        self.review_depth = "fixed"
         self.agent_max_diff_chars = 100_000
 
 
