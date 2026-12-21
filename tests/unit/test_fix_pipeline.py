@@ -186,6 +186,19 @@ def test_a_finished_file_does_not_hide_an_incomplete_one(monkeypatch):
     cfg = SimpleNamespace(review_profile="maintainer", review_depth="fixed", codebase_test_dir="", per_file_max_files=12, agent_max_diff_chars=100_000)
     assert main._run_investigator(cfg, _diff(2), user_prompt="u", pipeline_deadline=None).incomplete == "content_filtered"
 
+def test_a_file_whose_loop_returned_nothing_counts_as_not_reviewed(monkeypatch):
+    results = iter([agent_loop.AgentResult(text="t"), agent_loop.AgentResult(text="", error="bedrock_unavailable"),
+                    agent_loop.AgentResult(text="t")])
+    monkeypatch.setattr(agent_loop, "run", lambda **k: next(results))
+    cfg = SimpleNamespace(review_profile="maintainer", review_depth="fixed", codebase_test_dir="", per_file_max_files=12, agent_max_diff_chars=100_000)
+    result = main._run_investigator(cfg, _diff(3), user_prompt="u", pipeline_deadline=None)
+    assert (result.reviewed, result.skipped) == (2, 1)
+    # Empty notes with no error are a skipped file, not a deadline hit.
+    results = iter([agent_loop.AgentResult(text="t"), agent_loop.AgentResult(text=""), agent_loop.AgentResult(text="t")])
+    result = main._run_investigator(cfg, _diff(3), user_prompt="u", pipeline_deadline=None)
+    assert (result.reviewed, result.skipped, result.error) == (2, 1, None)
+
+
 def test_files_dropped_by_the_cap_are_not_a_deadline_hit(monkeypatch):
     # Only a real time cut-off is a per_file_deadline; a cap drop still skips files so the review is not clean.
     monkeypatch.setattr(agent_loop, "run", lambda **k: agent_loop.AgentResult(text="t"))

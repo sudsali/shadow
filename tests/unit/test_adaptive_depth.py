@@ -157,7 +157,7 @@ def test_the_reporter_has_room_for_a_large_review(monkeypatch):
     assert seen["max_tokens"] >= 32000
 
 
-@pytest.mark.parametrize("pattern, found", [(r"\bf\(a\+", True), (r"[fg]\(", True), ("f(a+)+", False), ("f|g", False),
+@pytest.mark.parametrize("pattern, found", [(r"\bf\(a\+", True), (r"[fg]\(", True), ("f(a+)+", False), ("f|g", True), ("f|g+", False),
                                             ("a*", False), (r"x\\(", False), ("a+", False), ("a?", False), ("a{2}", False)])
 def test_grep_off_the_main_thread_runs_only_patterns_that_cannot_backtrack(tmp_path, pattern, found):
     (tmp_path / "src").mkdir()

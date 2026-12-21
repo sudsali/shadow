@@ -1418,19 +1418,21 @@ def _run_investigator(cfg, diff, **run_kwargs):
         return agent_loop.run(**run_kwargs)
     paths = [path for path, _ in chunks]
     deadline = run_kwargs.get("pipeline_deadline")
-    merged, texts = _ChunkedResult(), []
+    merged, texts, started = _ChunkedResult(), [], 0
     for n, (path, chunk) in enumerate(chunks, 1):
         if deadline is not None and deadline - time.monotonic() < _PER_FILE_RESERVE_SECONDS:
             logger.warning("Per-file investigation stopped after %d/%d files: pipeline deadline", n - 1, len(chunks))
             break
-        merged.reviewed = n
+        started = n
         others = ", ".join(p for p in paths if p != path)
         file_kwargs = dict(run_kwargs, user_prompt=(
             f"Investigate only {_clean_code(path)}. The PR also changes: {_clean_code(others)}.\n<diff>\n{_truncate_diff_for_user_prompt(_clean_code(chunk), cfg.agent_max_diff_chars)}\n</diff>"))
         if sized:
             file_kwargs["caps"] = _file_caps(run_kwargs["caps"], chunk, cfg.investigator_file_max_tool_calls)
         result = agent_loop.run(**file_kwargs)
+        # A file whose loop returned no notes was not reviewed, whatever ended it.
         if result.text:
+            merged.reviewed += 1
             texts.append(f"## Scope: {_clean_code(path)}\n" + re.sub(r"(\bID\**\s*:[\s*`]*)(\w+)", rf"\1F{n}-\2", result.text))
         for attr in ("turns", "tool_calls", "tool_output_chars", "input_tokens", "output_tokens",
                      "cache_read_tokens", "cache_write_tokens"):
@@ -1441,8 +1443,8 @@ def _run_investigator(cfg, diff, **run_kwargs):
         merged.incomplete = merged.incomplete or result.incomplete
         merged.tool_trace += result.tool_trace
     merged.text = "\n\n".join(texts)
-    deadline_skipped = len(chunks) - merged.reviewed
-    merged.skipped = dropped + deadline_skipped
+    deadline_skipped = len(chunks) - started
+    merged.skipped = dropped + len(chunks) - merged.reviewed
     if deadline_skipped:
         merged.error = merged.error or "per_file_deadline"
     return merged

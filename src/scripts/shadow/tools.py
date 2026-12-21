@@ -59,7 +59,8 @@ TOOL_SPECS = [
                 "Search for a regex pattern across the codebase. Returns matching "
                 "lines as 'path:line:text'. Use to find references to a symbol, "
                 "method, type parameter, or any specific identifier across files. "
-                "If it returns an ERROR saying regex syntax is limited, retry with literal text."
+                "If it returns an ERROR saying regex syntax is limited, retry with literal text; "
+                "alternatives of literal text like foo|bar are allowed."
             ),
             "inputSchema": {
                 "json": {
@@ -252,8 +253,9 @@ _MAX_GREP_LINE_CHARS = 1000
 # Per-file and per-call regex time; a few stars like .*.*.*.*Z already take seconds on one short line.
 _GREP_FILE_SECONDS = 1.0
 _GREP_CALL_SECONDS = 30.0
-# Off the main thread no timer can stop a slow match, so only syntax that cannot backtrack may run.
-_BACKTRACKING_SYNTAX = re.compile(r"[|()*+?{]")
+# Off the main thread no timer can stop a slow match, so only syntax that cannot backtrack may run;
+# alternatives of literal text (foo|bar) cost at most their summed length per position, so they may.
+_BACKTRACKING_SYNTAX = re.compile(r"[()*+?{]")
 
 
 class _RegexTimeout(Exception):
@@ -326,7 +328,7 @@ def grep_codebase(pattern, path_glob, repo_root, src_dir, default_ext, deadline=
     if threading.current_thread() is not threading.main_thread():
         if _BACKTRACKING_SYNTAX.search(re.sub(r"\\.", "", pattern)):
             return ("ERROR: regex syntax is limited here: use literal text and escapes like \\b \\. \\(; "
-                    "groups, alternation (|) and quantifiers (* + ? {}) are not supported")
+                    "groups and quantifiers (* + ? {}) are not supported; literal alternatives like foo|bar are")
     elif _REDOS_PATTERN.search(pattern):
         return "ERROR: repeated groups like (...)+ are not supported (ReDoS risk)"
     try:
