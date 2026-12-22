@@ -143,7 +143,7 @@ jobs:
           pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/shadow-bot-runtime/requirements.txt"
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           role-session-name: shadow-${{ github.run_id }}-${{ github.run_attempt }}
