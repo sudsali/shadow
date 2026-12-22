@@ -167,6 +167,9 @@ def analyze():
         _write_artifact({"action": "SKIP", "reason": "fetch_failed", "is_pr": is_pr})
         return
 
+    # is_pr routes the run and is False for a comment on a PR; act() needs what the item is when its own lookup fails.
+    on_pr = is_pr or bool(item.get("pull_request"))
+
     # The footer must name the model that actually runs on this surface, including on early exits.
     surface_model_id = cfg.bedrock_model_id if is_pr else cfg.issue_model_id
 
@@ -198,7 +201,7 @@ def analyze():
         _write_artifact({
             "action": "ESCALATE", "labels": [], "response": "",
             "reason": "issue_reopened", "title": title,
-            "html_url": html_url, "number": number, "is_pr": is_pr,
+            "html_url": html_url, "number": number, "is_pr": is_pr, "on_pr": on_pr,
             "prompt_id": "n/a", "model_id": surface_model_id,
         })
         return
@@ -225,7 +228,7 @@ def analyze():
                 "labels": [cfg.escalate_label],
                 "response": "",
                 "reason": "rate_limited",
-                "title": title, "html_url": html_url, "number": number, "is_pr": is_pr,
+                "title": title, "html_url": html_url, "number": number, "is_pr": is_pr, "on_pr": on_pr,
                 "prompt_id": "n/a", "model_id": surface_model_id,
             })
             return
@@ -248,7 +251,7 @@ def analyze():
             _write_artifact({
                 "action": "ESCALATE", "labels": [], "response": "",
                 "reason": "max_replies_reached", "title": title,
-                "html_url": html_url, "number": number, "is_pr": is_pr,
+                "html_url": html_url, "number": number, "is_pr": is_pr, "on_pr": on_pr,
                 "prompt_id": "n/a", "model_id": surface_model_id,
             })
             return
@@ -256,7 +259,7 @@ def analyze():
             _write_artifact({
                 "action": "ESCALATE", "labels": [], "response": "",
                 "reason": "user_dissatisfied", "title": title,
-                "html_url": html_url, "number": number, "is_pr": is_pr,
+                "html_url": html_url, "number": number, "is_pr": is_pr, "on_pr": on_pr,
                 "prompt_id": "n/a", "model_id": surface_model_id,
             })
             return
@@ -287,7 +290,7 @@ def analyze():
         if not tmpl:
             _write_artifact({"action": "ESCALATE", "labels": [], "response": "",
                 "reason": "prompt_load_failed", "title": title, "html_url": html_url,
-                "number": number, "is_pr": is_pr, "prompt_id": "n/a", "model_id": surface_model_id})
+                "number": number, "is_pr": is_pr, "on_pr": on_pr, "prompt_id": "n/a", "model_id": surface_model_id})
             return
         system_prompt = tmpl + f"\n\n<knowledge_base>\n{context}\n</knowledge_base>"
         user_prompt = _format_issue_input(title, body, comments_text)
@@ -297,7 +300,7 @@ def analyze():
         if not tmpl:
             _write_artifact({"action": "ESCALATE", "labels": [], "response": "",
                 "reason": "prompt_load_failed", "title": title, "html_url": html_url,
-                "number": number, "is_pr": is_pr, "prompt_id": "n/a", "model_id": surface_model_id})
+                "number": number, "is_pr": is_pr, "on_pr": on_pr, "prompt_id": "n/a", "model_id": surface_model_id})
             return
         system_prompt = tmpl + (
             f"\n\n<knowledge_base>\n{context}\n</knowledge_base>\n"
@@ -315,13 +318,13 @@ def analyze():
         if _bedrock_throttled(bedrock):
             _write_artifact({
                 "action": "SKIP", "reason": "throttled",
-                "number": number, "is_pr": is_pr,
+                "number": number, "is_pr": is_pr, "on_pr": on_pr,
             })
             return
         _write_artifact({
             "action": "ESCALATE", "labels": [], "response": "",
             "reason": _bedrock_unavailable_reason(bedrock), "title": title,
-            "html_url": html_url, "number": number, "is_pr": is_pr,
+            "html_url": html_url, "number": number, "is_pr": is_pr, "on_pr": on_pr,
             "prompt_id": prompt_id, "model_id": surface_model_id,
         })
         return
@@ -337,7 +340,7 @@ def analyze():
                 _write_artifact({
                     "action": "ESCALATE", "labels": [], "response": "",
                     "reason": "prompt_load_failed: issue_respond", "title": title,
-                    "html_url": html_url, "number": number, "is_pr": is_pr,
+                    "html_url": html_url, "number": number, "is_pr": is_pr, "on_pr": on_pr,
                     "prompt_id": "n/a", "model_id": surface_model_id,
                 })
                 return
@@ -354,13 +357,13 @@ def analyze():
                 if _bedrock_throttled(bedrock):
                     _write_artifact({
                         "action": "SKIP", "reason": "throttled",
-                        "number": number, "is_pr": is_pr,
+                        "number": number, "is_pr": is_pr, "on_pr": on_pr,
                     })
                     return
                 _write_artifact({
                     "action": "ESCALATE", "labels": [], "response": "",
                     "reason": _bedrock_unavailable_reason(bedrock), "title": title,
-                    "html_url": html_url, "number": number, "is_pr": is_pr,
+                    "html_url": html_url, "number": number, "is_pr": is_pr, "on_pr": on_pr,
                     "prompt_id": prompts.prompt_version(respond_tmpl),
                     "model_id": surface_model_id,
                 })
@@ -383,7 +386,7 @@ def analyze():
         "response": parsed.get("response", ""),
         "inline_comments": parsed.get("inline_comments", []),
         "title": title, "html_url": html_url, "number": number, **extra,
-        "is_pr": is_pr, "prompt_id": prompt_id, "model_id": surface_model_id,
+        "is_pr": is_pr, "on_pr": on_pr, "prompt_id": prompt_id, "model_id": surface_model_id,
     })
 
 
@@ -412,6 +415,9 @@ def _validated_inline_comment(ic, comment):
 def _safe_id(value):
     """An artifact ID printed in the footer: plain identifier characters only; the footer wraps it in a code span."""
     return value if isinstance(value, str) and _SAFE_ID_RE.fullmatch(value) else "unknown"
+
+
+_USER_ESCALATIONS = ("user_dissatisfied", "max_replies_reached", "issue_reopened", "bug_reported")
 
 
 def act():
@@ -465,7 +471,9 @@ def act():
 
     live = gh.get_issue(number)
     live = live if isinstance(live, dict) else {}
-    is_pr = "pull_request" in live if live else cfg.event_type in ("pull_request", "pull_request_target")
+    # When the lookup fails, what analyze() fetched decides, so a PR stays free of internal-failure comments.
+    is_pr = "pull_request" in live if live else (
+        cfg.event_type in ("pull_request", "pull_request_target") or result.get("on_pr", result.get("is_pr")) is True)
     title = " ".join(_clean_prose(str(live.get("title") or "")).split())[:200]
 
     footer = (
@@ -534,6 +542,10 @@ def act():
 
     elif action == "ESCALATE":
         reason = result.get("reason", "")
+        # A PR hears only user hand-offs and a model reply; internal failures reach maintainers by label and Slack.
+        # ESCALATE skips the RESPOND-path sanitize, and the response may carry tool-read secrets.
+        safe_response = _no_html_comments(sanitize(response) or "") if response else ""
+        silent = is_pr and reason not in _USER_ESCALATIONS and (reason or not safe_response.strip())
         if reason == "user_dissatisfied":
             ack = (
                 "I understand my previous response wasn't helpful. "
@@ -550,8 +562,6 @@ def act():
                 "A maintainer has been notified and will follow up." + footer
             )
         else:
-            # ESCALATE skips the RESPOND-path sanitize, and the response may carry tool-read secrets.
-            safe_response = _no_html_comments(sanitize(response) or "") if response else ""
             if safe_response:
                 ack = (
                     safe_response + "\n\n"
@@ -573,7 +583,7 @@ def act():
             if rate_label not in escalate_labels:
                 escalate_labels.append(rate_label)
         posted_status = {
-            "comment": bool(gh.post_comment(number, ack)),
+            "comment": None if silent else bool(gh.post_comment(number, ack)),
             "labels": bool(gh.add_labels(number, escalate_labels)),
         }
         if not slack.send_escalation(number, title, html_url, escalate_labels):
@@ -596,7 +606,8 @@ def act():
 
     else:
         logger.warning(f"Unhandled action '{action}' for #{number}, escalating")
-        gh.post_comment(number, "This has been flagged for review by our maintainer team." + footer)
+        if not is_pr:
+            gh.post_comment(number, "This has been flagged for review by our maintainer team." + footer)
         if not slack.send_escalation(number, title, html_url, labels):
             _emit_slack_failure_metric("agentic" if is_pr else "issue")
 
@@ -1248,17 +1259,20 @@ def _run_agent_pipeline(*, cfg, gh, bedrock, number, title, body, html_url, item
 
     skipped = getattr(inv_result, "skipped", 0)
     unverified = crit_result.unverified if crit_result else 0
-    gaps = " ".join(filter(None, [skipped and f"Source files not reviewed: {skipped}.",
-                                  unverified and f"Possible issues left unverified: {unverified}."]))
-    lead = f"No issues found in the source files reviewed ({inv_result.reviewed}). " if skipped else "No verified issues found. "
-    partial_note = lead + gaps if gaps else ""
-    response = _build_clean_response(gh, head_sha, rep_inline_comments, cfg.bot_name,
-                                     incremental=bool(incremental_files), partial_note=partial_note)
-    if rep_inline_comments and gaps:
-        response = gaps
+    # A PR gets only verified findings or a complete clean review; what was not covered goes to the job summary.
+    partial = bool(skipped or unverified)
+    if partial:
+        _append_job_summary(f"Shadow partial review: {skipped} source files not reviewed, "
+                            f"{unverified} possible issues left unverified.")
+    if partial and not rep_inline_comments:
+        action, reason, response = "SKIP", "partial_review", ""
+    else:
+        action, reason = "RESPOND", None
+        response = _build_clean_response(gh, head_sha, rep_inline_comments, cfg.bot_name,
+                                         incremental=bool(incremental_files))
 
     _write_artifact_pipeline(
-        **artifact_kwargs, action="RESPOND", reason=None,
+        **artifact_kwargs, action=action, reason=reason,
         inline_comments=rep_inline_comments, response=response,
         metrics=_finalize_metrics(metrics, inv_result, crit_result),
         tool_trace=(inv_result.tool_trace + (crit_result.tool_trace if crit_result else [])),
@@ -1785,14 +1799,12 @@ def _truncate_diff_for_user_prompt(diff, max_chars):
     )
 
 
-def _build_clean_response(gh, head_sha, inline_comments, bot_name="shadow", incremental=False, partial_note=""):
+def _build_clean_response(gh, head_sha, inline_comments, bot_name="shadow", incremental=False):
     """Return the review body when there are no inline comments ("" otherwise). Full-review bodies end with
-    the `<!-- {bot_name}:clean -->` marker adopters grep for; incremental and partial reviews omit it."""
+    the `<!-- {bot_name}:clean -->` marker adopters grep for; incremental reviews omit it. Callers never pass
+    a partial review here: it posts only its findings, or nothing."""
     if inline_comments:
         return ""
-    if partial_note:
-        # Auto-approve keys on the marker, so an unfinished review must not carry it.
-        return partial_note
     if incremental:
         # Earlier findings may still be open, so no clean marker.
         return "No new issues in this push."
@@ -1803,6 +1815,18 @@ def _build_clean_response(gh, head_sha, inline_comments, bot_name="shadow", incr
         scrubbed = _scrub_ci_summary(ci_summary or "")
         return f"No code issues found, but {scrubbed}.\n<!-- {bot_name}:clean -->"
     return f"No issues found.\n<!-- {bot_name}:clean -->"
+
+
+def _append_job_summary(line):
+    """Append one line to the Actions job summary, which maintainers see on the run page and the PR never shows."""
+    path = os.getenv("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError as e:
+        logger.warning("Job summary not written (%s)", type(e).__name__)
 
 
 def _scrub_ci_summary(text):

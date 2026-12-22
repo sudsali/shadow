@@ -80,16 +80,14 @@ def pipeline(monkeypatch):
     return go
 
 
-def test_truncated_file_list_is_not_marked_clean(pipeline):
+def test_truncated_file_list_posts_nothing_and_is_never_marked_clean(pipeline):
     art = pipeline(diff=_diff(14), review_profile="maintainer")
-    assert art["action"] == "RESPOND" and CLEAN not in art["response"]
-    assert "source files reviewed (12). Source files not reviewed: 2." in art["response"]
+    assert (art["action"], art["reason"], art["response"]) == ("SKIP", "partial_review", "")
 
 
-def test_time_budget_cut_off_is_not_marked_clean(pipeline):
+def test_time_budget_cut_off_posts_nothing_and_is_never_marked_clean(pipeline):
     art = pipeline(diff=_diff(3), review_profile="maintainer", advance=100)
-    assert art["action"] == "RESPOND" and CLEAN not in art["response"]
-    assert "source files reviewed (1). Source files not reviewed: 2." in art["response"]
+    assert (art["action"], art["reason"], art["response"]) == ("SKIP", "partial_review", "")
 
 
 @pytest.mark.parametrize("file,line", [
@@ -244,10 +242,9 @@ def test_unfinished_item_beside_a_good_finding_keeps_the_good_one():
     assert ok and [c["file"] for c in comments] == ["b.py"]
 
 
-def test_findings_on_a_partial_review_still_say_files_were_not_reviewed(pipeline):
+def test_findings_on_a_partial_review_post_without_a_note(pipeline):
     art = pipeline(diff=_diff(14), inv_text=CONFIRMED, reporter=_reporter(("a.py", 2, "BUG")), review_profile="maintainer")
-    assert art["inline_comments"] and CLEAN not in art["response"]
-    assert "Source files not reviewed: 2." in art["response"] and "No issues found" not in art["response"]
+    assert (art["action"], art["response"]) == ("RESPOND", "") and art["inline_comments"]
 
 
 def test_findings_on_a_complete_review_add_no_note(pipeline):

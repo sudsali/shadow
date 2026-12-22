@@ -29,14 +29,14 @@ Each comment carries a collapsed `<details>` block — the **Refutation Trail** 
 
 Inline comments cover the full line range a finding is about, and overlapping findings on the same lines are merged into the most severe one.
 
-If the Critic checks and overturns every finding, the bot still posts a single `<!-- {bot.name}:clean -->`-marked confirmation so you can see the review ran. (Default `<!-- shadow:clean -->`; renamed if you set `bot.name` in `.shadow.yml`.) A review that skipped files or left possible issues unverified (no verdict, a verdict given because the budget ran out, or a finding the parser could not read) says so (`Possible issues left unverified: N.`) and never carries the marker.
+If the Critic checks and overturns every finding, the bot still posts a single `<!-- {bot.name}:clean -->`-marked confirmation so you can see the review ran. (Default `<!-- shadow:clean -->`; renamed if you set `bot.name` in `.shadow.yml`.) A review that skipped files or left possible issues unverified (no verdict, a verdict given because the budget ran out, or a finding the parser could not read) posts only its verified findings, or nothing, and never carries the marker; the counts go to the run's job summary.
 
 ### 2. Issue triage
 
 When an issue is opened or reopened, Shadow classifies it into one of three actions:
 
 - **RESPOND** — Shadow can answer from the codebase itself. Posts a comment citing specific files/lines, then escalates if the user pushes back.
-- **ESCALATE** — Adds a configurable label (default `needs-human`) and pings Slack if configured. The bot doesn't engage further until you do.
+- **ESCALATE** — Adds a configurable label (default `needs-human`) and pings Slack if configured. The bot doesn't engage further until you do. On a PR, an escalation caused by an internal failure adds no comment.
 - **CLOSE** — Spam, duplicate, or out-of-scope. Default is conservative — when in doubt, ESCALATE.
 
 The bot is told to default to ESCALATE; maintainer attention is the scarce resource it's protecting.
@@ -473,7 +473,7 @@ None of these needs Bedrock or a code change. Each takes effect on the next run.
 | Need | Action | Effect |
 |---|---|---|
 | Stop all activity | Set the repo or org **variable** `SHADOW_DISABLED=true` | Both jobs skip: no model call, no AWS session, nothing posted. Unset it to resume. |
-| Stop PR reviews, keep issues | Set the repo or org **variable** `BOT_AGENT_PIPELINE=0` | A PR event posts one short hand-off comment with the `needs-human` label, and a Slack ping if one is configured (reason `pipeline_disabled`). Issue events still run. |
+| Stop PR reviews, keep issues | Set the repo or org **variable** `BOT_AGENT_PIPELINE=0` | A PR event gets the `needs-human` label and a Slack ping if one is configured (reason `pipeline_disabled`), with no comment. Issue events still run. |
 | Switch model | Change `models` in `.shadow.yml`. A `BEDROCK_*_MODEL_ID` secret overrides it only if the caller forwards that secret. | The next run uses it. Every comment footer names the model and prompt that wrote it. |
 | Roll back the engine | Set the `uses:` ref and `shadow_ref` to the previous tag or SHA | The role trusts one ref (CloudFormation `ShadowWorkflowRef`), so update the stack to the older ref first and roll back every caller with it. A caller on any other ref cannot assume the role, so its run never reaches the model. |
 | Roll back a prompt | Bundled prompts roll back with the engine ref. For prompts in Secrets Manager, write the `AWSPREVIOUS` value back with `put-secret-value`. | The next run loads it. |

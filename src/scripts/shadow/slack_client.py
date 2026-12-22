@@ -33,7 +33,7 @@ class SlackClient:
             f"*{repo_prefix}Issue #{number}*\n"
             f">{safe_title}\n\n"
             f"*Labels:* {label_text}\n"
-            f"*Status:* {self._bot_name.title()} posted analysis on the issue\n\n"
+            f"*Status:* {self._bot_name.title()} flagged this for maintainer review\n\n"
             f"<{url}|View on GitHub>"
         )
         return self._send({"text": text})

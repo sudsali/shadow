@@ -60,6 +60,8 @@ def test_success_posts_and_returns_true(monkeypatch):
     assert ok is True
     assert captured["url"] == "https://hooks.slack.com/services/T/B/tok"
     assert "Issue #7" in captured["payload"]["text"]
+    # The page also fires when nothing was posted on GitHub, so it must not claim a post.
+    assert "flagged this for maintainer review" in captured["payload"]["text"] and "posted" not in captured["payload"]["text"]
 
 
 def test_secret_in_title_redacted_never_posted_raw(monkeypatch):

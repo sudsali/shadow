@@ -224,16 +224,18 @@ def test_metrics_name_the_fallback_model_that_produced_the_verdicts(run):
     assert art["metrics"]["critic"]["model_id"] == "fallback-model"
 
 
-def test_unverified_findings_block_the_clean_marker(run):
+def test_unverified_findings_post_nothing_and_never_the_clean_marker(run, monkeypatch, tmp_path):
+    out = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(out))
     crit = _m().agent_loop.AgentResult(text="verdicts", unverified=3)
     art = run("ID: C1\nSTATUS: CONFIRMED", (crit, None, []))
-    assert art["action"] == "RESPOND" and "<!-- shadow:clean -->" not in art["response"]
-    assert art["response"] == "No verified issues found. Possible issues left unverified: 3."
+    assert (art["action"], art["reason"], art["response"], art["inline_comments"]) == ("SKIP", "partial_review", "", [])
     assert art["metrics"]["critic"]["unverified"] == 3
+    assert out.read_text() == "Shadow partial review: 0 source files not reviewed, 3 possible issues left unverified.\n"
 
 
-def test_unverified_count_is_noted_beside_posted_findings(run):
+def test_verified_findings_post_without_a_note_when_others_were_left_unverified(run):
     finding = {"file": "a.py", "line": 1, "severity": "BUG", "comment": "c"}
     crit = _m().agent_loop.AgentResult(text="verdicts", unverified=2)
     art = run("ID: C1\nSTATUS: CONFIRMED", (crit, None, [finding]))
-    assert art["inline_comments"] and art["response"] == "Possible issues left unverified: 2."
+    assert (art["action"], art["response"]) == ("RESPOND", "") and art["inline_comments"]

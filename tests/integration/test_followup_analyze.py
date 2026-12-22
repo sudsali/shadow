@@ -481,3 +481,16 @@ def test_hourly_run_cap_does_not_re_page_an_escalated_item(_run):
     item = _item(labels=["needs-human"])
     art = _run(item, [], event_type="issues", event_action="opened", gh=_over_the_hourly_cap(item))
     assert (art["action"], art["reason"]) == ("SKIP", "already_escalated")
+
+
+@pytest.mark.parametrize("on_pr", [True, False])
+@pytest.mark.parametrize("case", ["rate_limited", "prompt_load_failed", "no_model_reply", "model_hand_off"])
+def test_a_comment_run_records_whether_the_item_is_a_pr(_run, monkeypatch, case, on_pr):
+    # act() decides from this whether it may comment when its own lookup fails; is_pr stays False on this surface.
+    item = dict(_item(), pull_request={"url": "x"}) if on_pr else _item()
+    comments = [_comment(BOT_ACTOR, "earlier reply"), _comment("human", "please help")]
+    if case == "prompt_load_failed":
+        monkeypatch.setattr(prompts_mod, "get_followup_prompt", lambda: "")
+    replies = {"model_hand_off": [json.dumps({"action": "ESCALATE", "response": "x"})], "no_model_reply": [None]}.get(case)
+    art = _run(item, comments, bedrock_responses=replies, gh=_over_the_hourly_cap(item) if case == "rate_limited" else None)
+    assert art["action"] == "ESCALATE" and (art["is_pr"], art["on_pr"]) == (False, on_pr)
