@@ -51,7 +51,7 @@ class _BigGh:
 
 @pytest.mark.parametrize("diff,files", [("x" * 101, [{"filename": "a.py"}]),
                                         ("x", [{"filename": f"{i}.py"} for i in range(3)])])
-def test_oversized_pr_escalates_without_calling_bedrock(monkeypatch, diff, files):
+def test_oversized_pr_is_skipped_without_calling_bedrock(monkeypatch, diff, files):
     m = importlib.import_module("shadow.main")
     written = {}
     monkeypatch.setattr(m, "_load_pipeline_prompts", lambda *a: ("inv", "crit", "rep"))
@@ -66,7 +66,7 @@ def test_oversized_pr_escalates_without_calling_bedrock(monkeypatch, diff, files
     m._run_agent_pipeline(cfg=cfg, gh=_BigGh(diff, files), bedrock=None, number=7, title="t", body="b",
                           html_url=PR_URL, item={}, context="", codebase_map="", comments_data=[],
                           is_pr_update=False)
-    assert (written["action"], written["reason"]) == ("ESCALATE", "diff_too_large_for_review")
+    assert (written["action"], written["reason"]) == ("SKIP", "diff_too_large_for_review")
 
 
 # act(): allowlist, sanitize, html_url

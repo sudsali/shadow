@@ -164,12 +164,16 @@ def test_preflight_cap_measures_the_cleaned_diff(monkeypatch):
     monkeypatch.setattr(m, "_maybe_compute_incremental", lambda *a: ("", set()))
     monkeypatch.setattr(m, "_write_artifact", lambda d: written.update(d))
     monkeypatch.setattr(m, "_run_investigator", lambda *a, **k: called.append(1))
+    summary = []
+    monkeypatch.setattr(m, "_append_job_summary", summary.append)
     cfg = SimpleNamespace(escalate_label="needs-human", max_diff_for_review=1000, max_files_for_review=0,
                           agent_max_diff_chars=100_000, bedrock_model_id="inv", review_profile="precise", event_after="sha")
     assert len(raw) < 1000
     m._run_agent_pipeline(cfg=cfg, gh=Gh(), bedrock=None, number=1, title="t", body="b", html_url="u",
                           item={}, context="", codebase_map="", comments_data=[], is_pr_update=False)
-    assert written["reason"] == "diff_too_large_for_review" and not called
+    # A large PR is not flagged on the PR: no needs-human label, no Bedrock call.
+    assert (written["action"], written["reason"], written.get("labels")) == ("SKIP", "diff_too_large_for_review", None)
+    assert not called and len(summary) == 1 and "BOT_MAX_DIFF_FOR_REVIEW_CHARS" in summary[0]
 
 
 def test_per_file_review_sees_the_whole_diff_and_the_incremental_diff_is_capped(monkeypatch):
@@ -199,6 +203,35 @@ def test_per_file_review_sees_the_whole_diff_and_the_incremental_diff_is_capped(
     assert seen["diff"] == raw
     assert "diff truncated at 300 chars" in seen["system"] and "y" * 400 not in seen["system"]
     assert "\u202e" not in seen["system"] and "<U+202E></diff_>" in seen["system"]
+
+
+def test_the_reporter_sees_the_diff_cut_like_every_other_prompt(monkeypatch):
+    m = _m()
+    seen = {}
+    raw = "diff --git a/f.py b/f.py\n+" + "x" * 5000 + "\n"
+
+    class Gh(_Gh):
+        def get_pr_diff(self, n):
+            return raw
+
+    monkeypatch.setattr(m, "_load_pipeline_prompts", lambda *a: ("inv", "crit", "rep"))
+    monkeypatch.setattr(m, "_maybe_compute_incremental", lambda *a: ("", set()))
+    monkeypatch.setattr(m, "_build_caps", lambda *a: (None, None))
+    monkeypatch.setattr(m, "ToolRunner", lambda *a, **k: None)
+    monkeypatch.setattr(m, "_write_artifact_pipeline", lambda **k: None)
+    monkeypatch.setattr(m, "_write_artifact", lambda d: None)
+    monkeypatch.setattr(m, "_bedrock_throttled", lambda b: False)
+    monkeypatch.setattr(m, "_run_investigator", lambda cfg, diff, **k: m.agent_loop.AgentResult(text="no findings"))
+    monkeypatch.setattr(m, "_run_critic_and_reporter", lambda **k: seen.update(k) or (
+        None, m.PipelineEvent.NO_CONFIRMED_FINDINGS, [], m._empty_stage_metrics()))
+    cfg = SimpleNamespace(
+        escalate_label="needs-human", max_diff_for_review=0, max_files_for_review=0,
+        agent_max_diff_chars=300, pipeline_wall_clock_seconds=60, bedrock_model_id="inv",
+        critic_model_id="crit", review_profile="precise", event_after="sha", bot_name="shadow")
+    m._run_agent_pipeline(cfg=cfg, gh=Gh(), bedrock=None, number=1, title="t", body="b", html_url="u",
+                          item={}, context="", codebase_map="", comments_data=[], is_pr_update=False)
+    # With no size cap, a huge diff must not reach the Reporter whole.
+    assert "diff truncated at 300 chars" in seen["reporter_system"] and "x" * 400 not in seen["reporter_system"]
 
 
 @pytest.mark.parametrize("stop", ["content_filtered", "max_tokens"])

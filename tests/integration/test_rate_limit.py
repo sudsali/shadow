@@ -104,7 +104,7 @@ def test_max_diff_for_review_default(monkeypatch):
         monkeypatch.setenv("SHADOW_REPO_ROOT", tmp)
         from shadow.config import Config
         cfg = Config()
-        assert cfg.max_diff_for_review == 100_000
+        assert cfg.max_diff_for_review == 0
 
 
 def test_max_diff_for_review_env_override(monkeypatch):
@@ -125,7 +125,7 @@ def test_max_files_for_review_default(monkeypatch):
         monkeypatch.setenv("SHADOW_REPO_ROOT", tmp)
         from shadow.config import Config
         cfg = Config()
-        assert cfg.max_files_for_review == 50
+        assert cfg.max_files_for_review == 0
 
 
 def test_max_files_for_review_env_override(monkeypatch):

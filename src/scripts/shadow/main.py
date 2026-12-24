@@ -1135,14 +1135,15 @@ def _run_agent_pipeline(*, cfg, gh, bedrock, number, title, body, html_url, item
 
     # Each hidden character grows to `<U+XXXX>`, so the caps measure the text the models will see.
     prompt_diff = _clean_code(diff)
-    # Cost ceiling: per-stage costs multiply on huge PRs, so skip Bedrock for outliers.
+    # A cost ceiling the repository set; a large PR is not a problem to flag on the PR, so the job summary says why.
     if (cfg.max_diff_for_review > 0 and len(prompt_diff) > cfg.max_diff_for_review) \
             or (cfg.max_files_for_review > 0 and len(pr_files) > cfg.max_files_for_review):
         logger.warning("Pre-flight cap hit on #%s: diff=%d chars, files=%d",
                        number, len(prompt_diff), len(pr_files))
+        _append_job_summary(f"Shadow did not review this PR: its diff ({len(prompt_diff)} characters, {len(pr_files)} files) "
+                            "is over BOT_MAX_DIFF_FOR_REVIEW_CHARS or BOT_MAX_FILES_FOR_REVIEW.")
         _write_artifact({
-            "action": "ESCALATE",
-            "labels": [cfg.escalate_label],
+            "action": "SKIP",
             "response": "",
             "reason": "diff_too_large_for_review",
             "title": title, "html_url": html_url, "number": number, "is_pr": True,
@@ -1165,7 +1166,7 @@ def _run_agent_pipeline(*, cfg, gh, bedrock, number, title, body, html_url, item
     critic_system = _render(critic_tmpl, current_date=today) + static_context + _UNTRUSTED_REMINDER
     reporter_system = (
         _render(reporter_tmpl, current_date=today)
-        + f"\n<diff>\n{prompt_diff}\n</diff>\n"
+        + f"\n<diff>\n{_truncate_diff_for_user_prompt(prompt_diff, cfg.agent_max_diff_chars)}\n</diff>\n"
         + f"<existing_feedback>\n{existing_feedback}\n</existing_feedback>\n"
         + _UNTRUSTED_REMINDER
     )

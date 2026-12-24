@@ -366,7 +366,7 @@ def test_max_bot_replies_out_of_range_clamps_with_warning(monkeypatch, caplog):
 
 
 def test_int_env_negative_falls_back_with_warning(monkeypatch, caplog):
-    """A negative _int_env value falls back to the default, since the pre-flight caps gate on `> 0` and would be disabled."""
+    """A negative _int_env value falls back to the default instead of passing through."""
     import logging
     _set_required_env(monkeypatch)
     monkeypatch.delenv("BOT_MAX_DIFF_FOR_REVIEW_CHARS", raising=False)
@@ -376,13 +376,10 @@ def test_int_env_negative_falls_back_with_warning(monkeypatch, caplog):
         from shadow.config import Config
         with caplog.at_level(logging.WARNING, logger="shadow"):
             cfg = Config()
-        assert cfg.max_diff_for_review == 100_000, (
-            "negative must fall back to default 100_000, not pass through; "
-            "main.py:1152 gates on `> 0` so -1 would silently disable the cap"
-        )
+        assert cfg.max_diff_for_review == 0, "negative must fall back to the default 0, not pass through"
         assert any(
             "BOT_MAX_DIFF_FOR_REVIEW_CHARS" in r.message
-            and r.message.endswith("using default 100000")
+            and r.message.endswith("using default 0")
             for r in caplog.records
         ), f"no negative-fallback warning; records: {[r.message for r in caplog.records]}"
 

@@ -108,7 +108,7 @@ permissions:
   statuses: read
 jobs:
   shadow:
-    uses: sudsali/shadow/.github/workflows/shadow-review.yml@v2.0
+    uses: sudsali/shadow/.github/workflows/shadow-review.yml@v2.1
     secrets:
       AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
       GUARDRAIL_ID: ${{ secrets.GUARDRAIL_ID }}
@@ -236,8 +236,8 @@ GitHub doesn't pass a caller's `env:` block to a reusable workflow. Under `shado
 | `BOT_TOOLS_READ_PR` | off | `true` (also `.shadow.yml` `review.tools_read_pr`) lets the Investigator's and Critic's tools read the PR's version of the code, so files the PR adds can be opened and line numbers match the diff. Shadow rebuilds each changed file in a temporary copy of the base checkout from the PR diff it already has. It never fetches or runs the PR's code. A file it cannot rebuild exactly (binary, symlink, submodule, cut from the diff, or changed on the base branch since the PR forked) is reported to the model as unreadable. If the copy cannot be made, the tools read the base branch as before. The artifact's `tool_tree` block says what was read, and the job summary says so when a file could not be read or the copy could not be made. The reusable workflow does not forward this variable, so use the `.shadow.yml` key there. It is read from the base branch, so a PR cannot turn it on for itself. |
 | `BOT_PER_FILE_MAX_FILES` | `12` | Maintainer profile: the most files that get their own Investigator loop (the largest diffs first). |
 | `BOT_REPORTER_MIN_REMAINING_S` | `60` | Reporter is pre-empted if less than this remains. On the structured protocol the grouping call is skipped instead, and each finding posts on its own. |
-| `BOT_MAX_DIFF_FOR_REVIEW_CHARS` | `100000` | Pre-flight diff cap. Diff above this → ESCALATE before any Bedrock call. |
-| `BOT_MAX_FILES_FOR_REVIEW` | `50` | Pre-flight file-count cap. Same shape as above. |
+| `BOT_MAX_DIFF_FOR_REVIEW_CHARS` | `0` (off) | Optional pre-flight diff cap. A PR whose diff is larger is skipped before any Bedrock call, with the reason in the job summary; it gets no comment and no label. |
+| `BOT_MAX_FILES_FOR_REVIEW` | `0` (off) | Optional pre-flight file-count cap. Same shape as above. |
 | `BOT_MAX_RUNS_PER_HOUR` | `20` | Per-(repo, item) hourly run cap. `0` disables. Capped at `100`; values above clamp with a warning. Negative values fall back to default. Hit → ESCALATE with a `<bot.name>:rate-limited` label. |
 | `BOT_ALLOWED_LABELS` | `bug,enhancement,question,documentation,help-wanted` | Comma-separated allowlist of labels issue-triage may apply (also settable as a list under `.shadow.yml` `bot.allowed_labels`). Model-proposed labels outside the set are dropped. Empty/garbage falls back to the default. |
 | `BOT_ESCALATE_BUG_REPORTS` | `true` | When an issue answer carries the `bug` label, post it as an escalation (escalate label + Slack) instead of a plain reply, so a reported bug always reaches a maintainer. Also `.shadow.yml` `bot.escalate_bug_reports`. |
@@ -318,7 +318,7 @@ Shadow is BYO-AWS today. The bot calls Bedrock from **your** account, you get th
 
 ### Recommended: one-click CloudFormation Launch Stack
 
-[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?templateURL=https://raw.githubusercontent.com/sudsali/shadow/v2.0/infrastructure/shadow-iam-stack.yaml&stackName=shadow-bot)
+[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?templateURL=https://raw.githubusercontent.com/sudsali/shadow/v2.1/infrastructure/shadow-iam-stack.yaml&stackName=shadow-bot)
 
 The button opens AWS Console with [`infrastructure/shadow-iam-stack.yaml`](infrastructure/shadow-iam-stack.yaml) pre-loaded. Fill in:
 
@@ -358,7 +358,7 @@ PYTHONPATH=src/scripts python -m shadow.doctor --role-arn $ARN --region $REGION
 
 > **Deploy in your Bedrock region.** The button opens CloudFormation in `us-east-1`; if your `BedrockRegion`/`aws_region` is elsewhere, switch the console region before creating the stack. The optional anomaly alarms are regional and only see metrics emitted in their own region, so a region mismatch leaves them permanently green.
 
-> **Heads-up on the template URL:** the Launch Stack button resolves `…/sudsali/shadow/v2.0/infrastructure/shadow-iam-stack.yaml` at click time — pinned to the `v2.0` release tag, so it's stable as long as you use this button. If you bump to a newer Shadow release, grab that release's Launch Stack URL. For fully reproducible IAM provisioning, download the YAML at a specific SHA and upload it manually.
+> **Heads-up on the template URL:** the Launch Stack button resolves `…/sudsali/shadow/v2.1/infrastructure/shadow-iam-stack.yaml` at click time — pinned to the `v2.1` release tag, so it's stable as long as you use this button. If you bump to a newer Shadow release, grab that release's Launch Stack URL. For fully reproducible IAM provisioning, download the YAML at a specific SHA and upload it manually.
 
 ### Manual setup (alternative)
 
@@ -481,7 +481,7 @@ Every analyze run writes a `shadow_result.json` artifact, retained 7 days by Git
 The per-PR levers (under [What it costs](#what-it-costs)) bound a single review. These three guards bound **fleet-wide** spend, defending against PR/issue spam and runaway traffic:
 
 - **Per-(repo, item) hourly rate limit** (`BOT_MAX_RUNS_PER_HOUR`, default `20`). Caps how many times a single PR or issue can trigger Shadow per rolling hour. Beyond the limit, the bot ESCALATES with a `<bot.name>:rate-limited` label instead of running the agent pipeline. Defends against an adversary closing/reopening or editing a PR title in a loop. Set to `0` to disable. **Issue/issue_comment events** require `run-name: "Shadow #${{ github.event.issue.number || ... }}"` in your caller workflow so the rate-limit gate can match prior runs (see [`examples/caller-workflow.yml`](examples/caller-workflow.yml)).
-- **Pre-flight diff/file caps** (`BOT_MAX_DIFF_FOR_REVIEW_CHARS`, `BOT_MAX_FILES_FOR_REVIEW`, defaults `100000` / `50`). A 50-file PR makes the Investigator read 5+ files, the Critic re-reads, the Reporter formats — costs multiply. Diff or file count above the cap → ESCALATE before any Bedrock call. Pre-flight escalation is ~$0; a runaway pipeline on a giant PR is $5+.
+- **Optional pre-flight diff/file caps** (`BOT_MAX_DIFF_FOR_REVIEW_CHARS`, `BOT_MAX_FILES_FOR_REVIEW`, off by default). Large PRs are reviewed: the per-file Investigator, the diff cuts and the pipeline time limit bound the work, and in the structured protocol a finding left unchecked does not post. A repository that wants a cost ceiling can set either cap; a PR over it is skipped before any Bedrock call, with the reason in the job summary and no comment or label on the PR.
 - **AWS Budgets opt-in via CFN** (`MonthlyBudgetLimit` parameter on `shadow-iam-stack.yaml`). Set a positive USD amount + a `BudgetEmailAddress` and the stack creates an `AWS::Budgets::Budget` filtered to Amazon Bedrock spend, with email alerts at 80% and 100%. `0` skips Budget creation (default — AWS Budgets bills $0.02/budget/day, so opt-in only). Email-only today; auto-shutdown via `SHADOW_DISABLED` is a planned upgrade.
 - **Behavioral-anomaly alarms via CFN** (provisioned when `BudgetEmailAddress` is set). Four CloudWatch alarms aggregate the `Shadow` namespace fleet-wide via a Metrics Insights query (`SELECT SUM(...) FROM "Shadow"`): an **escalation spike** (`EscalationSpikeThreshold`, default `25`/hr — flags prompt-injection/abuse bursts or systemic failures), an **invocation spike** (`InvocationSpikeThreshold`, default `100`/hr — flags public-trigger floods driving Bedrock spend, faster than the monthly Budget), an **approval spike** (`ApprovalSpikeThreshold`, default `5`/hr — flags a burst of auto-approvals), and a **high-risk approval** alarm (`HighRiskApprovalThreshold`, default `0` — pages on the first auto-approval of a first-time contributor or large diff). The last two only receive data where auto-approval is enabled (see [Auto-approval](#auto-approval)). All notify the `AlarmTopicArn` SNS topic (`BudgetEmailAddress` auto-subscribed — confirm the email). Detection latency is up to 1 hour; tune thresholds to your fleet volume to avoid false pages. **Deploy the stack in the same region as your `aws_region`/`BedrockRegion`** — CloudWatch alarms are regional and see only metrics emitted in their own region; the auto-approve workflow's emit job must use that same region. The alarms depend on Shadow's metric emission, so they are blind if `SHADOW_CLOUDWATCH_DISABLED=true` (they sit green, not red — absence of data isn't a breach). These are Metrics Insights query alarms, billed per alarm plus the metrics each query scans (which grows with your repo/reason cardinality) — small but not flat; see [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/).
 

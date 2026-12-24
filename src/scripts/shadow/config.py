@@ -161,9 +161,9 @@ class Config:
             shadow_config.get(yml, "bot", "max_runs_per_hour"),
             20,
         ), 20, name="BOT_MAX_RUNS_PER_HOUR (or yaml bot.max_runs_per_hour)")
-        # Escalate oversized PRs before any Bedrock call; each agent stage multiplies their cost.
-        self.max_diff_for_review = _int_env("BOT_MAX_DIFF_FOR_REVIEW_CHARS", 100_000)
-        self.max_files_for_review = _int_env("BOT_MAX_FILES_FOR_REVIEW", 50)
+        # Optional cost ceilings, off by default: the per-file Investigator and the diff cuts already bound a large PR.
+        self.max_diff_for_review = _int_env("BOT_MAX_DIFF_FOR_REVIEW_CHARS", 0)
+        self.max_files_for_review = _int_env("BOT_MAX_FILES_FOR_REVIEW", 0)
 
         self.bedrock_timeout = 240
         self.max_context_chars = 800000
