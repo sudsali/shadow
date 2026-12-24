@@ -17,6 +17,8 @@ Common fields (all optional; config.py reads the full set):
     review:
       profile: precise              # or maintainer
       depth: fixed                  # or adaptive (maintainer only): per-finding Critic, per-file budgets by size
+      tools_read_pr: false          # or true: the tools read the PR's version of the code
+      knowledge_base: true          # or false: leave the knowledge base out of PR reviews
 
 """
 import logging

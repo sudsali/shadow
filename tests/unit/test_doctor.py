@@ -310,6 +310,47 @@ def test_doctor_aws_clients_fail_fast(monkeypatch):
         assert cfg.connect_timeout <= 5 and cfg.read_timeout <= 30 and cfg.retries["max_attempts"] <= 2
 
 
+def _bedrock_probe_calls(monkeypatch, tmp_path, critic_model):
+    import boto3
+
+    calls = []
+
+    class _Bedrock:
+        def converse(self, **kwargs):
+            calls.append(kwargs)
+            return {}
+
+    monkeypatch.setattr(boto3, "client", lambda name, **_kwargs: _Bedrock())
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "same-model")
+    monkeypatch.setenv("BEDROCK_CRITIC_MODEL_ID", critic_model)
+    monkeypatch.setenv("BEDROCK_CRITIC_FALLBACK_MODEL_ID", critic_model)
+    monkeypatch.setenv("BEDROCK_REPORTER_MODEL_ID", "reporter-model")
+    monkeypatch.setenv("BEDROCK_ISSUE_MODEL_ID", "reporter-model")
+
+    result = doctor._Result()
+    doctor._check_bedrock_access(
+        _Args(region="us-east-1", repo_root=str(tmp_path)), result,
+    )
+    assert result.fails == 0
+    return calls
+
+
+def test_critic_equal_to_investigator_is_probed_once_with_schema(monkeypatch, tmp_path):
+    calls = _bedrock_probe_calls(monkeypatch, tmp_path, "same-model")
+
+    critic_calls = [call for call in calls if call["modelId"] == "same-model"]
+    assert len(critic_calls) == 1
+    assert "outputConfig" in critic_calls[0]
+
+
+def test_distinct_critic_is_probed_with_schema(monkeypatch, tmp_path):
+    calls = _bedrock_probe_calls(monkeypatch, tmp_path, "critic-model")
+
+    critic_calls = [call for call in calls if call["modelId"] == "critic-model"]
+    assert len(critic_calls) == 1
+    assert "outputConfig" in critic_calls[0]
+
+
 class _Never:
     def converse(self, **_kw):
         return {}

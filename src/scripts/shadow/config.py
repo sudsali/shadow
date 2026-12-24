@@ -60,7 +60,7 @@ class Config:
         if self.issue_model_id != self.reporter_model_id:
             logger.info("Issue-answer model: %s (reporter: %s)",
                         self.issue_model_id, self.reporter_model_id)
-        # Critic runs converse_with_tools — override must support tool use.
+        # Critic runs tools and grouping — override must support tool use and structured output.
         self.critic_model_id = _scrub_model_id(shadow_config.env_or(
             "BEDROCK_CRITIC_MODEL_ID",
             shadow_config.get(yml, "models", "critic"),
@@ -202,14 +202,19 @@ class Config:
         self.review_profile = resolve_review_profile(yml)
         self.review_depth = resolve_review_depth(yml, self.review_profile)
         # 0 would leave every finding unchecked, so it means the default (parallelism floors at 1).
-        self.critic_finding_max_tool_calls = _int_env("BOT_CRITIC_FINDING_MAX_TOOL_CALLS", 6) or 6
-        self.critic_finding_max_turns = _int_env("BOT_CRITIC_FINDING_MAX_TURNS", 4) or 4
+        # On deequ, 6 calls ran out before the test search that decides a finding; 12 and 7 let it finish.
+        self.critic_finding_max_tool_calls = _int_env("BOT_CRITIC_FINDING_MAX_TOOL_CALLS", 12) or 12
+        self.critic_finding_max_turns = _int_env("BOT_CRITIC_FINDING_MAX_TURNS", 7) or 7
         self.critic_max_findings = _int_env("BOT_CRITIC_MAX_FINDINGS", 24) or 24
-        self.critic_parallelism = max(1, _int_env("BOT_CRITIC_PARALLELISM", 4))
+        self.critic_parallelism = max(1, _int_env("BOT_CRITIC_PARALLELISM", 8))
         self.investigator_file_max_tool_calls = _int_env("BOT_INVESTIGATOR_FILE_MAX_TOOL_CALLS", 30)
         self.escalate_bug_reports = str(shadow_config.env_or(
             "BOT_ESCALATE_BUG_REPORTS", shadow_config.get(yml, "bot", "escalate_bug_reports"), "true",
         )).strip().lower() not in ("0", "false", "no", "off")
+        self.tools_read_pr = str(shadow_config.env_or(
+            "BOT_TOOLS_READ_PR", shadow_config.get(yml, "review", "tools_read_pr"), "false",
+        )).strip().lower() in ("1", "true", "yes", "on")
+        self.review_knowledge_base = str(shadow_config.get(yml, "review", "knowledge_base")).strip().lower() not in ("0", "false", "no", "off")
         self.per_file_max_files = _int_env("BOT_PER_FILE_MAX_FILES", 12) or 12
         # Per-file loops run sequentially; 780s keeps the analyze job under its 15-minute timeout.
         self.pipeline_wall_clock_seconds = _int_env(

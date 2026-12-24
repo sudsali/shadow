@@ -27,9 +27,9 @@ When a PR is opened or pushed, Shadow reads the diff, investigates with `read_fi
 
 Each comment carries a collapsed `<details>` block — the **Refutation Trail** — showing the Investigator's hypothesis and the Critic's failed counter-argument. You can read why each finding survived without leaving the PR.
 
-Inline comments cover the full line range a finding is about, and overlapping findings on the same lines are merged into the most severe one.
+Inline comments cover the full line range a finding is about. With the bundled prompts, findings that describe the same defect post as one comment that keeps each finding's text. With a text-protocol prompt, overlapping findings on the same lines are merged into the most severe one.
 
-If the Critic checks and overturns every finding, the bot still posts a single `<!-- {bot.name}:clean -->`-marked confirmation so you can see the review ran. (Default `<!-- shadow:clean -->`; renamed if you set `bot.name` in `.shadow.yml`.) A review that skipped files or left possible issues unverified (no verdict, a verdict given because the budget ran out, or a finding the parser could not read) posts only its verified findings, or nothing, and never carries the marker; the counts go to the run's job summary.
+If the Critic checks and overturns every finding, the bot still posts a single `<!-- {bot.name}:clean -->`-marked confirmation so you can see the review ran. (Default `<!-- shadow:clean -->`; renamed if you set `bot.name` in `.shadow.yml`.) A review that skipped files or left possible issues unverified (no verdict, a verdict given because the budget ran out, or a finding the parser could not read or the Investigator never recorded) posts only its verified findings, or nothing, and never carries the marker; the counts go to the run's job summary.
 
 ### 2. Issue triage
 
@@ -54,7 +54,7 @@ Set `SLACK_WEBHOOK_URL` and Shadow posts a one-line summary to a Slack channel o
 - **Auto-close PRs.** Shadow only comments and labels. You decide what merges.
 - **Auto-merge.** Shadow never merges; you decide what merges. (Auto-*approve* is available as an opt-in, off by default — see [Auto-approval](#auto-approval).)
 - **Cross-repo refactors.** Shadow scopes to one repo at a time.
-- **Check out PR head code.** The workflow uses `pull_request_target` and reads only the base-branch checkout, defending against the [pwn-request attack](https://securitylab.github.com/research/github-actions-preventing-pwn-requests/) where untrusted PR code runs in privileged context.
+- **Check out PR head code.** The workflow uses `pull_request_target` and checks out only the base branch, defending against the [pwn-request attack](https://securitylab.github.com/research/github-actions-preventing-pwn-requests/) where untrusted PR code runs in privileged context.
 
 ---
 
@@ -65,11 +65,11 @@ Set `SLACK_WEBHOOK_URL` and Shadow posts a one-line summary to a Slack channel o
    (finds)            (disproves)   (posts only what survives)
 ```
 
-Three agents. The Investigator emits structured findings with hypothesis, evidence, and confidence. The Critic — running with **independent context, no shared tool trace** — re-reads the cited code with its own tool calls and tries to overturn each finding. The Reporter posts only findings the Critic upheld AND with confidence ≥ 8.
+Three agents. The Investigator emits structured findings with hypothesis, evidence, and confidence. The Critic — running with **independent context, no shared tool trace** — re-reads the cited code with its own tool calls and tries to overturn each finding. Only findings the Critic upheld AND with confidence ≥ 8 (6 under the maintainer profile) are posted. With the bundled prompts, code applies those rules by finding ID and each finding posts from its own record, with no Reporter (see [Structured findings](#structured-findings)).
 
 This is generator–verifier as the **core architecture**, not a re-rank step. A single agent can't disprove itself; the pipeline forces independent verification before anything reaches your repo.
 
-**Cost-aware model split:** Investigator and Critic run on Opus 5.5 (deep search + independent verification). Reporter runs on Haiku 5.5 (cheap structured-JSON formatting). The two reasoning stages dominate token spend; the Reporter is a thin formatting pass.
+**Cost-aware model split:** Investigator and Critic run on Opus 5.5 (deep search + independent verification). Reporter runs on Haiku 5.5 (cheap structured-JSON formatting). The two reasoning stages dominate token spend; the Reporter is a thin formatting pass. With the bundled prompts the Reporter is not called on PR reviews: one short call to the Critic model groups the checked findings instead.
 
 ---
 
@@ -108,7 +108,7 @@ permissions:
   statuses: read
 jobs:
   shadow:
-    uses: sudsali/shadow/.github/workflows/shadow-review.yml@v1.15
+    uses: sudsali/shadow/.github/workflows/shadow-review.yml@v2.0
     secrets:
       AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
       GUARDRAIL_ID: ${{ secrets.GUARDRAIL_ID }}
@@ -205,6 +205,8 @@ review:
                                     # Critic finds code that disproves it, and posts only BUG and EDGE_CASE
                                     # findings plus DESIGN at confidence 8 or higher.
   depth: fixed                      # fixed (default) | adaptive (maintainer profile only; see BOT_REVIEW_DEPTH).
+  tools_read_pr: false              # true lets the tools read the PR's version of the code; see BOT_TOOLS_READ_PR.
+  knowledge_base: true              # false leaves the KB_S3_* knowledge base out of PR reviews; issue answers keep it.
 
 # Override per-stage models if you want a different cost/quality trade-off.
 # Env vars BEDROCK_MODEL_ID / BEDROCK_REPORTER_MODEL_ID / BEDROCK_CRITIC_MODEL_ID /
@@ -212,7 +214,7 @@ review:
 models:
   investigator: us.anthropic.claude-opus-5-5
   critic: us.anthropic.claude-opus-5-5
-  reporter: us.anthropic.claude-haiku-5-5   # PR-review JSON formatting only
+  reporter: us.anthropic.claude-haiku-5-5   # text-protocol PR-review JSON formatting only
   # issue: us.anthropic.claude-sonnet-5-5   # issue/followup answers; defaults to `reporter`.
 ```
 
@@ -230,9 +232,10 @@ GitHub doesn't pass a caller's `env:` block to a reusable workflow. Under `shado
 | `BOT_AGENT_MAX_DIFF_CHARS` | `200000` | Per-agent diff truncation limit. |
 | `BOT_PIPELINE_WALL_CLOCK_S` | `480` (`780` under the maintainer profile) | Total agent-pipeline wall-clock budget. Per-file loops stop starting when less than 240s remains, so the Critic and Reporter still run. |
 | `BOT_REVIEW_PROFILE` | `precise` | `precise` or `maintainer` (also `.shadow.yml` `review.profile`). The maintainer profile swaps the Critic, Critic commit and Reporter prompts. With bring-your-own prompts it reads `<name>-maintainer-prompt` secrets for those stages (for example `my-bot/pr-critic-maintainer-prompt`), never your base secrets for those stages. If you set a prompt prefix (`SM_*`) and the maintainer secret for the Critic or Reporter is missing, the review escalates instead of running the bundled prompt; with no prefix set it uses the bundled maintainer prompts. |
-| `BOT_REVIEW_DEPTH` | `fixed` | `fixed` or `adaptive` (also `.shadow.yml` `review.depth`); `adaptive` needs the maintainer profile, and other profiles run `fixed`. It runs one small Critic per candidate finding in parallel, lets a finding its own Critic upheld after checking clear the Reporter's confidence cut, and gives each file one Investigator tool call per 25 changed lines (between the base budget and `BOT_INVESTIGATOR_FILE_MAX_TOOL_CALLS`, default `30`). Per-finding limits: `BOT_CRITIC_FINDING_MAX_TOOL_CALLS` (`6`), `BOT_CRITIC_FINDING_MAX_TURNS` (`4`); `BOT_CRITIC_MAX_FINDINGS` (`24`) caps the findings checked per review (the rest count as unverified) and `BOT_CRITIC_PARALLELISM` (`4`) the Critics run at once. These parallel Critics' grep accepts literal text, escapes and alternatives of literal text (`foo\|bar`), not groups or quantifiers. The reusable workflow does not forward these variables. |
+| `BOT_REVIEW_DEPTH` | `fixed` | `fixed` or `adaptive` (also `.shadow.yml` `review.depth`); `adaptive` needs the maintainer profile, and other profiles run `fixed`. It runs one small Critic per candidate finding in parallel, lets a finding its own Critic upheld after checking clear the Reporter's confidence cut, and gives each file one Investigator tool call per 25 changed lines (between the base budget and `BOT_INVESTIGATOR_FILE_MAX_TOOL_CALLS`, default `30`). Per-finding limits: `BOT_CRITIC_FINDING_MAX_TOOL_CALLS` (`12`), `BOT_CRITIC_FINDING_MAX_TURNS` (`7`); `BOT_CRITIC_MAX_FINDINGS` (`24`) caps the findings checked per review (the rest count as unverified) and `BOT_CRITIC_PARALLELISM` (`8`) the Critics run at once. These parallel Critics' grep accepts literal text, escapes and alternatives of literal text (`foo\|bar`), not groups or quantifiers. The reusable workflow does not forward these variables. |
+| `BOT_TOOLS_READ_PR` | off | `true` (also `.shadow.yml` `review.tools_read_pr`) lets the Investigator's and Critic's tools read the PR's version of the code, so files the PR adds can be opened and line numbers match the diff. Shadow rebuilds each changed file in a temporary copy of the base checkout from the PR diff it already has. It never fetches or runs the PR's code. A file it cannot rebuild exactly (binary, symlink, submodule, cut from the diff, or changed on the base branch since the PR forked) is reported to the model as unreadable. If the copy cannot be made, the tools read the base branch as before. The artifact's `tool_tree` block says what was read, and the job summary says so when a file could not be read or the copy could not be made. The reusable workflow does not forward this variable, so use the `.shadow.yml` key there. It is read from the base branch, so a PR cannot turn it on for itself. |
 | `BOT_PER_FILE_MAX_FILES` | `12` | Maintainer profile: the most files that get their own Investigator loop (the largest diffs first). |
-| `BOT_REPORTER_MIN_REMAINING_S` | `60` | Reporter is pre-empted if less than this remains. |
+| `BOT_REPORTER_MIN_REMAINING_S` | `60` | Reporter is pre-empted if less than this remains. On the structured protocol the grouping call is skipped instead, and each finding posts on its own. |
 | `BOT_MAX_DIFF_FOR_REVIEW_CHARS` | `100000` | Pre-flight diff cap. Diff above this → ESCALATE before any Bedrock call. |
 | `BOT_MAX_FILES_FOR_REVIEW` | `50` | Pre-flight file-count cap. Same shape as above. |
 | `BOT_MAX_RUNS_PER_HOUR` | `20` | Per-(repo, item) hourly run cap. `0` disables. Capped at `100`; values above clamp with a warning. Negative values fall back to default. Hit → ESCALATE with a `<bot.name>:rate-limited` label. |
@@ -245,11 +248,11 @@ GitHub doesn't pass a caller's `env:` block to a reusable workflow. Under `shado
 | `DRY_RUN` | `false` | When `true`, Shadow writes the artifact but doesn't post comments. Bypasses the `BOT_REQUIRE_GUARDRAIL` gate. |
 | `BEDROCK_MODEL_ID` | `us.anthropic.claude-opus-5-5` | Investigator model. |
 | `BEDROCK_REPORTER_MODEL_ID` | `us.anthropic.claude-haiku-5-5` | Reporter model. Default is Haiku because formatting JSON does not need a stronger model. |
-| `BEDROCK_CRITIC_MODEL_ID` | falls back to `BEDROCK_MODEL_ID` | Critic model. |
+| `BEDROCK_CRITIC_MODEL_ID` | falls back to `BEDROCK_MODEL_ID` | Critic model. It also makes the structured protocol's grouping call, so it must support tool use and structured output. `shadow doctor` probes both. |
 | `BEDROCK_CRITIC_FALLBACK_MODEL_ID` | `us.anthropic.claude-opus-4-8` | Reruns the Critic once when Bedrock ends its turn with `content_filtered`, which Opus 5.5 can do on ordinary code. The run's `metrics.critic.model_id` names the model that produced the verdicts. Set it with `.shadow.yml` `models.critic_fallback`; the reusable workflow does not forward this variable. Set it equal to the Critic model to turn the retry off. |
 | `BEDROCK_ISSUE_MODEL_ID` | falls back to `BEDROCK_REPORTER_MODEL_ID` | Issue/followup answer model. Decoupled from the PR Reporter so you can answer issues on a stronger model while keeping PR-review JSON formatting cheap. **Must support structured output.** |
 | `GUARDRAIL_ID` / `GUARDRAIL_VERSION` | unset | Bedrock Guardrail ID + version. **The CFN Launch Stack provisions one by default**; copy the `GuardrailId`/`GuardrailVersion` outputs into these repo secrets after stack deploy. A later stack update that edits the guardrail does not publish a new version: create one and update `GUARDRAIL_VERSION`. **Required for production runs** — with `require_guardrail` defaulting to `true`, a `DRY_RUN=false` run refuses to start when these are unset (pass `require_guardrail: 'false'` under `with:` to opt out). When set, the guardrail scans each PR or issue title and body as untrusted input and filters model output on every Converse call, on top of the local sanitizer and prompt constraints. The diff, tool results and later turns go in plain text blocks and are not scanned by it. |
-| `KB_S3_BUCKET` / `KB_S3_KEY` | unset | Optional S3-hosted knowledge base appended to the Investigator's system prompt. Useful for project-specific conventions. The IAM role needs `s3:GetObject` on that bucket; CFN doesn't grant this — extend the role yourself. |
+| `KB_S3_BUCKET` / `KB_S3_KEY` | unset | Optional S3-hosted knowledge base added to the system prompts of PR reviews and issue answers. Useful for project-specific conventions. Every Investigator and Critic call of a PR review sends it, so a large one can be most of the cost. `review.knowledge_base: false` in `.shadow.yml` leaves it out of PR reviews. The IAM role needs `s3:GetObject` on that bucket; CFN doesn't grant this — extend the role yourself. |
 | `SLACK_WEBHOOK_URL` | unset | Slack channel webhook for escalation pings. Set to a [Slack incoming webhook URL](https://api.slack.com/messaging/webhooks); the bot posts a one-line summary to that channel on every ESCALATE. The URL must start with `https://hooks.slack.com/services/`; any other value turns Slack off and logs a warning in the act job. |
 | `SHADOW_DISABLED` | unset | Set as a repo or org **variable** (Settings → Variables, NOT Secrets) to fleet-wide-disable. |
 | `SHADOW_VERIFY_ARTIFACT` | `true` | Verifies analyze→act artifact integrity. Set `false` only for combined-job flows. |
@@ -291,6 +294,22 @@ Requirements and cautions:
 - **Region** — set `aws_region` to where the secrets and Bedrock model access live; a region mismatch makes the secrets unreadable (core prompts fail closed, commit prompts silently fall back — run `shadow doctor` to catch it).
 - **Trust boundary** — a prompt secret *is* the reviewer's/triager's system prompt. Anyone with `secretsmanager:PutSecretValue` on it can rewrite how the bot reviews PRs or triages issues. Restrict write access and enable CloudTrail on those secrets (see [Security model](#security-model)).
 
+### Structured findings
+
+The Investigator prompt decides how findings travel. When the resolved prompt contains `record_finding`, as the bundled one does, the run uses the structured protocol. Any other prompt runs the text protocol, unchanged. No flag selects it. The artifact's `protocol` field names the one that ran.
+
+On the structured protocol:
+
+- The Investigator submits each finding as a `record_finding` tool call, and code validates it. Text is never read for findings. A finding written as text, a rejected call, or notes with nothing recorded get one repair turn. Whatever is still missing blocks the clean marker.
+- A finding posts only when the Critic upheld that finding's ID after a tool result that showed code. A list of paths from `list_dir` or `find_tests_for`, or the note about files the tools could not read, does not count. At `fixed` depth one Critic run covers every finding, so one such result counts for all of them.
+- Code applies the maintainer profile's severity floor and the confidence cut: 6 under the maintainer profile, 8 under `precise`. At `adaptive` depth a finding its own Critic upheld clears the cut. **A different cut in a custom Reporter prompt has no effect.**
+- Each checked finding posts from its own record: its comment, evidence and trigger, with the Investigator's hypothesis and the Critic's rationale in the Refutation Trail. The Reporter prompt is still loaded, and fails closed, but it is not called.
+- One call to the Critic model groups findings that describe the same defect. A group posts as one comment that keeps every finding's text, at the group's highest severity. It posts inline only when every finding in it sits on a diff line. Otherwise, and in the fallback comment GitHub gets when a review is rejected, its findings post on their own, exactly as with no grouping. If the call fails, or a group would be too long for one comment, the findings post on their own.
+
+To move a custom Investigator prompt to this protocol, replace every section that describes STATUS blocks with the version in `prompts/pr-investigator.txt`. No other prompt changes, and the Investigator commit secret is not used. Dry-run a PR and check that the artifact says `"protocol": "structured"`.
+
+> **Rollback order.** An engine without `record_finding` cannot read findings from a structured prompt and can post a false clean review. Restore the previous Investigator secret first, read it back, and only then pin the older engine.
+
 ---
 
 ## AWS setup
@@ -299,7 +318,7 @@ Shadow is BYO-AWS today. The bot calls Bedrock from **your** account, you get th
 
 ### Recommended: one-click CloudFormation Launch Stack
 
-[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?templateURL=https://raw.githubusercontent.com/sudsali/shadow/v1.15/infrastructure/shadow-iam-stack.yaml&stackName=shadow-bot)
+[![Launch Stack](https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png)](https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?templateURL=https://raw.githubusercontent.com/sudsali/shadow/v2.0/infrastructure/shadow-iam-stack.yaml&stackName=shadow-bot)
 
 The button opens AWS Console with [`infrastructure/shadow-iam-stack.yaml`](infrastructure/shadow-iam-stack.yaml) pre-loaded. Fill in:
 
@@ -339,7 +358,7 @@ PYTHONPATH=src/scripts python -m shadow.doctor --role-arn $ARN --region $REGION
 
 > **Deploy in your Bedrock region.** The button opens CloudFormation in `us-east-1`; if your `BedrockRegion`/`aws_region` is elsewhere, switch the console region before creating the stack. The optional anomaly alarms are regional and only see metrics emitted in their own region, so a region mismatch leaves them permanently green.
 
-> **Heads-up on the template URL:** the Launch Stack button resolves `…/sudsali/shadow/v1.15/infrastructure/shadow-iam-stack.yaml` at click time — pinned to the `v1.15` release tag, so it's stable as long as you use this button. If you bump to a newer Shadow release, grab that release's Launch Stack URL. For fully reproducible IAM provisioning, download the YAML at a specific SHA and upload it manually.
+> **Heads-up on the template URL:** the Launch Stack button resolves `…/sudsali/shadow/v2.0/infrastructure/shadow-iam-stack.yaml` at click time — pinned to the `v2.0` release tag, so it's stable as long as you use this button. If you bump to a newer Shadow release, grab that release's Launch Stack URL. For fully reproducible IAM provisioning, download the YAML at a specific SHA and upload it manually.
 
 ### Manual setup (alternative)
 
@@ -414,7 +433,7 @@ The workflow also publishes `ApprovalGranted` / `HighRiskApproval` metrics so th
 
 You're letting a bot read your repo and post on your behalf. Here's the trust boundary.
 
-- **Base-branch lock.** The workflow uses `pull_request_target` with the **base branch** checked out — never the PR head. `.shadow.yml` and Shadow code execute from the locked baseline, not from untrusted PR content. This is the documented mitigation for the [pull_request_target attack pattern](https://securitylab.github.com/research/github-actions-preventing-pwn-requests/).
+- **Base-branch lock.** The workflow uses `pull_request_target` with the **base branch** checked out — never the PR head. `.shadow.yml` and Shadow code execute from the locked baseline, not from untrusted PR content. With `review.tools_read_pr` on, the model's read-only tools see a temporary copy with the PR's changes applied as plain text. Nothing in it is executed. This is the documented mitigation for the [pull_request_target attack pattern](https://securitylab.github.com/research/github-actions-preventing-pwn-requests/).
 - **Two-job permission split.** The `analyze` job has `id-token: write` (calls Bedrock) but **cannot post to GitHub**. The `act` job has `pull-requests: write` + `issues: write` but **cannot call AWS**. Compromise of either job has reduced blast radius.
 - **OIDC trust scoping.** The `job_workflow_ref` claim pins your AWS role to **this workflow file at this version**. A fork that copies the workflow path can't assume your role — the claim is checked by AWS STS, not by Shadow.
 - **`.shadow.yml` path validation.** Absolute paths and `..` segments in `codebase.src_dir`/`test_dir` are rejected at load time; the field falls back to default with a workflow-log warning.
@@ -447,8 +466,10 @@ Pick the trade-off:
 
 Every analyze run writes a `shadow_result.json` artifact, retained 7 days by GitHub. Read these blocks if you need to audit what Shadow did on your PR:
 
-- **`provenance`** — per-stage prompt fingerprints (SHA-256), a rollup hash, the Shadow git ref, and the model IDs that ran. Tampering with `prompts/*.txt` upstream changes the rollup. The per-prompt `source` field takes one of three values: `file:prompts/<name>` (Shadow's bundled default), `env:VAR_NAME` (inline `*_PROMPT` override), or `sm:<secret-name>` (a Secrets Manager prompt via [`prompt_sm_prefix`](#bring-your-own-prompts)). A commit-phase prompt whose SM secret is missing shows `file:` (it falls back to the bundled default); the core prompts fail closed instead. Provenance covers **all eight** prompts the bot loads — the five PR-pipeline prompts *and* the three issue-triage / follow-up prompts (`issue_classify`, `issue_respond`, `followup`) — so a swap or override of any customer-visible prompt on any surface changes the rollup. All eight also honor `prompt_sm_prefix`.
+- **`provenance`** — per-stage prompt fingerprints (SHA-256), a rollup hash, the Shadow git ref, and the model IDs that ran. Tampering with `prompts/*.txt` upstream changes the rollup. The per-prompt `source` field takes one of three values: `file:prompts/<name>` (Shadow's bundled default), `env:VAR_NAME` (inline `*_PROMPT` override), or `sm:<secret-name>` (a Secrets Manager prompt via [`prompt_sm_prefix`](#bring-your-own-prompts)). A commit-phase prompt whose SM secret is missing shows `file:` (it falls back to the bundled default); the core prompts fail closed instead. Provenance covers **all eight** prompts the bot loads — the five PR-pipeline prompts *and* the three issue-triage / follow-up prompts (`issue_classify`, `issue_respond`, `followup`) — so a swap or override of any customer-visible prompt on any surface changes the rollup. The rollup also covers the structured protocol's three built-in prompts: commit, repair and grouping. All eight also honor `prompt_sm_prefix`.
+- **`protocol`** and **`findings`**: `structured` or `text`. A structured run lists every recorded finding with its `verdict`, whether that verdict was `checked`, its `text_source` (`investigator`) and one `outcome`: `posted`, `grouped` (posts inside the comment of the finding named in `grouped_into`), `disproved`, `below_floor`, `overturned`, `no_verdict` (no checked verdict), `below_cut`, `filtered` (outside the push, or a NIT on a push) or `not_posted` (the run failed before posting). `grouped` records analyze's decision: act still posts the finding on its own when its group cannot post inline. Each posted comment carries `order`, and a group carries `members` and `standalone`, the comment each finding would post alone. `metrics.investigator` adds `findings`, `missed`, `miss_kinds` before and after the repair turn, and `repair_turns`. On the structured protocol `metrics.reporter` describes the grouping call: `model_id` is the Critic model, and `grouping_failure` is null or one of `deadline`, `circuit_open`, `throttled`, `guardrail`, `incomplete`, `timeout`, `bedrock_failed`, `partial_json`, `wrong_shape_json` or `partition`.
 - **`security_events`** — per-PR histogram of sanitizer blocks during the analyze stage. Categories like `aws_access_key`, `github_pat`, `jwt`, `ignore previous instructions` — never the matched value itself. The `by_category` list shows which categories fired and how often. (Sanitizer blocks during the act stage land in workflow logs, not the artifact.)
+- **`critic_verdicts`**: the Critic's `VERDICT:` line for each finding it checked (its full reply when one Critic reviewed all findings), secret-scanned like `investigator_summary`. A finding with no line got no verdict. Absent when the Critic did not run or returned nothing.
 - **`_integrity`** — SHA-256 of the artifact body, bound to `(repo, run_id, pr_number)`. The `act` job verifies this before posting; a replayed or tampered artifact is rejected. `RUN_ATTEMPT` is intentionally excluded so `gh run rerun --failed-only` still verifies. Set `SHADOW_VERIFY_ARTIFACT=false` to opt out (combined-job flows only).
 - **Refutation Trail in posted comments** — UPHELD findings include a collapsed `<details>` block showing the Investigator's hypothesis and the Critic's disprove attempt when either is non-empty. The disprove pattern is *auditable* because adopters can read why each surviving finding survived.
 - **CloudWatch custom metrics** — `Shadow/CostPerPR`, `Shadow/CriticOverturnRate`, `Shadow/InputTokens`, `Shadow/OutputTokens`, `Shadow/Invocations`, `Shadow/Escalations` per analyze run, plus `Shadow/Throttled` on throttled runs. The act job has no AWS credentials, so it emits no metrics. Dimensions: `Repository`, `Pipeline`, and `Reason`. Set `SHADOW_CLOUDWATCH_DISABLED=true` to opt out. CloudFormation grants `cloudwatch:PutMetricData` scoped to the `Shadow` namespace.
@@ -475,7 +496,7 @@ None of these needs Bedrock or a code change. Each takes effect on the next run.
 | Stop all activity | Set the repo or org **variable** `SHADOW_DISABLED=true` | Both jobs skip: no model call, no AWS session, nothing posted. Unset it to resume. |
 | Stop PR reviews, keep issues | Set the repo or org **variable** `BOT_AGENT_PIPELINE=0` | A PR event gets the `needs-human` label and a Slack ping if one is configured (reason `pipeline_disabled`), with no comment. Issue events still run. |
 | Switch model | Change `models` in `.shadow.yml`. A `BEDROCK_*_MODEL_ID` secret overrides it only if the caller forwards that secret. | The next run uses it. Every comment footer names the model and prompt that wrote it. |
-| Roll back the engine | Set the `uses:` ref and `shadow_ref` to the previous tag or SHA | The role trusts one ref (CloudFormation `ShadowWorkflowRef`), so update the stack to the older ref first and roll back every caller with it. A caller on any other ref cannot assume the role, so its run never reaches the model. |
+| Roll back the engine | Set the `uses:` ref and `shadow_ref` to the previous tag or SHA | The role trusts one ref (CloudFormation `ShadowWorkflowRef`), so update the stack to the older ref first and roll back every caller with it. A caller on any other ref cannot assume the role, so its run never reaches the model. With a structured Investigator secret, restore the secret first (see [Structured findings](#structured-findings)). |
 | Roll back a prompt | Bundled prompts roll back with the engine ref. For prompts in Secrets Manager, write the `AWSPREVIOUS` value back with `put-secret-value`. | The next run loads it. |
 | Revoke AWS access | Delete the role, as in Removing Shadow | Every run fails before the model call. |
 

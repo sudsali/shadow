@@ -729,21 +729,67 @@ def find_tests_for(target, repo_root, src_dir, default_ext, test_dir_override=""
     return _truncate("\n".join(out))
 
 
+_PR_READ_FILE_DESCRIPTION = (
+    "Read a file (or a slice of it) from this PR's version of the code: files the PR adds are here, and line "
+    "numbers match the diff's right side. Returns content with line numbers prefixed. Max 200 lines per call — "
+    "request a specific range for large files. Files larger than 5 MB are rejected; use grep_codebase to find "
+    "lines and request a narrower range."
+)
+
+
+PR_TREE_NOTE = "Note: these files changed by this PR "
+
+
+def strip_pr_tree_note(text):
+    """A tool result without the note ToolRunner puts in front of it, so it can be judged as evidence."""
+    return text.partition("\n")[2] if text.startswith(PR_TREE_NOTE) else text
+
+
+def tool_specs(cfg, reads_pr=False):
+    """TOOL_SPECS; reads_pr describes read_file as reading the PR's version, which ToolRunner does when it has a PR tree."""
+    specs = TOOL_SPECS
+    if reads_pr:
+        # The base-branch warning would steer the model away from the PR files it can read.
+        specs = [dict(s, toolSpec=dict(s["toolSpec"], description=_PR_READ_FILE_DESCRIPTION))
+                 if s["toolSpec"]["name"] == "read_file" else s for s in specs]
+    return specs
+
+
 class ToolRunner:
     """Dispatches tool calls by name. pipeline_deadline (monotonic seconds, set at construction)
     bounds the walk-based tools."""
 
-    def __init__(self, cfg, repo_root, pipeline_deadline=None):
+    def __init__(self, cfg, repo_root, pipeline_deadline=None, pr_tree=None):
         self._cfg = cfg
-        self._repo_root = repo_root
+        self._pr_tree = pr_tree  # when set, the tools read this copy instead of the base checkout
+        self.reads_pr = pr_tree is not None
+        self._repo_root = pr_tree.root if pr_tree else repo_root
         self._pipeline_deadline = pipeline_deadline
 
     def with_deadline(self, deadline):
         """A runner whose walks stop at `deadline`, for a caller with less time than the pipeline."""
-        return ToolRunner(self._cfg, self._repo_root, pipeline_deadline=deadline)
+        return ToolRunner(self._cfg, self._repo_root, pipeline_deadline=deadline, pr_tree=self._pr_tree)
 
     def run(self, name, args):
         """Execute a tool call. Returns a string. Never raises."""
+        text = self._dispatch(name, args)
+        if not self._pr_tree:
+            return text
+        if name == "read_file":
+            path = args.get("path") if isinstance(args, dict) else None
+            if isinstance(path, str) and self._pr_tree.hides(path):
+                return (f"ERROR: this PR changes '{path}', but its new content could not be rebuilt. "
+                        "Use the diff; the base version is not shown.")
+            return text
+        missing = sorted(self._pr_tree.unreadable)
+        if not missing or text.startswith("ERROR"):
+            return text
+        why = "could not be rebuilt and were not searched"
+        more = f" and {len(missing) - 10} more" if len(missing) > 10 else ""
+        # First, so it survives when a long result is cut.
+        return f"{PR_TREE_NOTE}{why}: {', '.join(missing[:10])}{more}\n{text}"
+
+    def _dispatch(self, name, args):
         if not isinstance(args, dict):
             return f"ERROR: tool args must be an object, got {type(args).__name__}"
         try:

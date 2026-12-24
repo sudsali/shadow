@@ -1,10 +1,11 @@
-"""Multi-turn Bedrock Converse tool-use loop with budget caps and a text-only commit phase."""
+"""Multi-turn Bedrock Converse tool-use loop with budget caps and a final commit phase."""
 import logging
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional
 
+from . import findings
 from .bedrock_client import fit_for_guardrail
 from .sanitizer import sanitize
 from .tools import DEFAULT_PER_TOOL_CALL_CAPS, _truncate
@@ -44,6 +45,10 @@ class AgentResult:
     model_id: Optional[str] = None  # set only when a fallback model produced this result
     unverified: int = 0  # candidate findings without a checked verdict; nonzero blocks the clean marker
     tool_trace: List[Dict[str, Any]] = field(default_factory=list)
+    findings: List[Dict[str, Any]] = field(default_factory=list)  # accepted record_finding records, in first-call order
+    missed: int = 0  # findings the model wrote or tried to record that never reached `findings`
+    miss_kinds: Dict[str, int] = field(default_factory=dict)
+    repair_turns: int = 0
 
 
 # A Bedrock call with less than this left would time out and count against the circuit breaker.
@@ -70,6 +75,7 @@ def run(
     untrusted_user_prompt: Optional[str] = None,
     commit_phase_user_prompt: Optional[str] = None,
     model_id: Optional[str] = None,
+    repair=None,
 ):
     """Run the tool-use loop and return an AgentResult.
 
@@ -94,10 +100,27 @@ def run(
             _run_commit_phase(
                 bedrock_client, agent_name, system_prompt, messages,
                 commit_phase_user_prompt, tool_specs, caps, result, pipeline_deadline,
-                model_id=model_id,
+                tool_runner=tool_runner, model_id=model_id,
             )
         result.text = _aggregate_all_assistant_text(messages)
         result.incomplete = None if result.commit_phase_ran else result.error
+        if (getattr(tool_runner, "records_findings", False) and repair is not None
+                and result.incomplete is None and not _out_of_time(pipeline_deadline)):
+            repair_prompt = repair(result.text)
+            if repair_prompt:
+                tool_runner.start_repair()
+                error = result.error
+                _, finished = _record_only_turn(
+                    bedrock_client, agent_name, system_prompt, messages, repair_prompt,
+                    tool_specs, caps, result, pipeline_deadline, tool_runner,
+                    model_id=model_id,
+                )
+                result.error = error  # the run already finished; a cut-off repair turn shows only in repair_turns
+                # Only a finished repair turn can clear a miss the caller has no ID for.
+                result.repair_turns = int(finished)
+                result.text = _aggregate_all_assistant_text(messages)
+        if getattr(tool_runner, "records_findings", False):
+            result.findings = tool_runner.records()
         return result
 
     for turn in range(max(0, caps.max_turns)):
@@ -178,14 +201,22 @@ def run(
 
 def _run_commit_phase(bedrock_client, agent_name, system_prompt, messages,
                       commit_phase_user_prompt, tool_specs, caps, result,
-                      pipeline_deadline, model_id: Optional[str] = None):
-    """One final turn prompting text only. Keeps tool_specs: Bedrock raises ValidationException
-    on tool blocks in history without toolConfig, so only the prompt suppresses new tool calls."""
+                      pipeline_deadline, model_id: Optional[str] = None, tool_runner=None):
+    """Run one legacy text-only or structured record-only final turn, retaining tool_specs for valid history."""
     if _out_of_time(pipeline_deadline):
         logger.warning(
             "[%s] commit phase skipped: pipeline wall-clock already past",
             agent_name,
         )
+        return
+    if getattr(tool_runner, "records_findings", False):
+        concluded, finished = _record_only_turn(
+            bedrock_client, agent_name, system_prompt, messages,
+            commit_phase_user_prompt, tool_specs, caps, result,
+            pipeline_deadline, tool_runner, model_id=model_id,
+        )
+        # A turn cut off after some records may have lost the rest, so the run stays incomplete.
+        result.commit_phase_ran = finished and concluded
         return
     # Bedrock rejects two consecutive user messages, so merge into the trailing one.
     if messages and messages[-1].get("role") == "user":
@@ -229,6 +260,75 @@ def _run_commit_phase(bedrock_client, agent_name, system_prompt, messages,
         result.commit_phase_ran = True
 
 
+def _record_only_turn(bedrock_client, agent_name, system_prompt, messages,
+                      user_prompt, tool_specs, caps, result, pipeline_deadline,
+                      tool_runner, model_id: Optional[str] = None):
+    """Run one turn where only record_finding tool calls execute. Returns (concluded, finished): whether the model
+    recorded something or ended with text, and whether the turn ran to its own end."""
+    if _out_of_time(pipeline_deadline):
+        logger.warning("[%s] record-only turn skipped: pipeline wall-clock already past", agent_name)
+        return False, False
+    if messages and messages[-1].get("role") == "user":
+        last_content = list(messages[-1].get("content", []))
+        last_content.append({"text": user_prompt})
+        messages[-1] = {"role": "user", "content": last_content}
+    else:
+        messages.append({"role": "user", "content": [{"text": user_prompt}]})
+
+    try:
+        resp = bedrock_client.converse_with_tools(
+            system_prompt=system_prompt,
+            messages=messages,
+            tool_specs=tool_specs,
+            max_tokens=caps.max_tokens_per_call,
+            model_id=model_id,
+            timeout_seconds=_time_left(pipeline_deadline),
+        )
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as e:
+        logger.error("[%s] record-only bedrock error: %s", agent_name, type(e).__name__)
+        return False, False
+    if resp is None:
+        logger.warning("[%s] record-only turn returned None", agent_name)
+        return False, False
+
+    usage = resp.get("usage") or {}
+    result.input_tokens += usage.get("inputTokens") or 0
+    result.output_tokens += usage.get("outputTokens") or 0
+    result.cache_read_tokens += usage.get("cacheReadInputTokens") or 0
+    result.cache_write_tokens += usage.get("cacheWriteInputTokens") or 0
+
+    msg = resp.get("output", {}).get("message", {})
+    if msg:
+        messages.append(msg)
+    recorded = False
+    tool_results = []
+    for block in msg.get("content", []):
+        if "toolUse" not in block:
+            continue
+        tool_use = block["toolUse"]
+        if tool_use.get("name") == findings.NAME:
+            text = _execute_or_budget(
+                findings.NAME, tool_use.get("input") or {}, agent_name, result.turns + 1,
+                tool_runner, caps, result, defaultdict(int),
+            )
+            recorded = True
+        else:
+            text = "IGNORED: only record_finding runs on this turn."
+        tool_results.append({"toolResult": {
+            "toolUseId": tool_use.get("toolUseId", ""),
+            "content": [{"text": text}],
+        }})
+    if tool_results:
+        messages.append({"role": "user", "content": tool_results})
+
+    stop = resp.get("stopReason")
+    if stop not in ("end_turn", "tool_use"):
+        logger.warning("[%s] record-only turn stopped early: %s", agent_name, stop)
+        result.error = stop or "missing stopReason"
+    logger.info("[%s] record-only turn emitted %d output tokens", agent_name, usage.get("outputTokens") or 0)
+    return recorded or (stop == "end_turn" and bool(_extract_text(msg))), stop in ("end_turn", "tool_use")
+
+
 def _build_user_content(trusted, untrusted, *, has_guardrail):
     """Wrap only `untrusted` in guardContent; the diff stays in `trusted` because it exceeds the ~25K guardContent cap."""
     if untrusted and has_guardrail:
@@ -267,6 +367,9 @@ def _run_tool_calls(msg, agent_name, turn, tool_runner, caps, result, per_tool_c
 def _execute_or_budget(tool_name, tool_args, agent_name, turn, tool_runner,
                        caps, result, per_tool_calls):
     """Run the tool, or return a budget-exhausted text the model will read."""
+    if tool_name == findings.NAME and getattr(tool_runner, "records_findings", False):
+        text = tool_runner.run(tool_name, tool_args)
+        return _truncate(clean_code(text if isinstance(text, str) else str(text), tags=False))
     per_tool_cap = caps.per_tool_max_calls.get(tool_name)
     if per_tool_cap is not None and per_tool_calls[tool_name] >= per_tool_cap:
         logger.info("[%s turn=%d] %s budget exhausted", agent_name, turn, tool_name)

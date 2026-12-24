@@ -122,9 +122,9 @@ def _check_bedrock_access(args, result):
     critic_fallback = resolve("BEDROCK_CRITIC_FALLBACK_MODEL_ID", "critic_fallback", _DEFAULT_CRITIC_FALLBACK_MODEL)
     issue = resolve("BEDROCK_ISSUE_MODEL_ID", "issue", reporter)
     # (label, model_id, needs_structured_output): some models reject outputConfig, so probe with a schema.
-    needed = [("Investigator", investigator, False), ("Reporter", reporter, True)]
+    needed = [("Investigator", investigator, critic == investigator), ("Reporter", reporter, True)]
     if critic != investigator:
-        needed.append(("Critic", critic, False))
+        needed.append(("Critic", critic, True))
     if critic_fallback not in (critic, investigator):
         needed.append(("Critic fallback", critic_fallback, False))
     if issue != reporter:

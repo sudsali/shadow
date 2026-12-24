@@ -340,19 +340,56 @@ class GitHubClient:
 
         valid_lines = self._get_valid_diff_lines(number)
 
-        valid_comments = []
-        invalid_comments = []
-        for ic in inline_comments:
+        projection = []
+        groups = {}
+        for position, ic in enumerate(inline_comments):
+            standalone = ic.get("standalone")
+            if isinstance(standalone, list) and standalone:
+                groups[position] = ic
+                projection.extend((entry, position) for entry in standalone)
+            else:
+                projection.append((ic, None))
+        if any("order" in ic for ic, _group in projection):
+            projection = [
+                item for _position, item in sorted(
+                    enumerate(projection),
+                    key=lambda positioned: positioned[1][0].get("order", positioned[0]),
+                )
+            ]
+
+        def inline_payload(ic):
             line = ic.get("line")
             path = ic.get("file", "")
-            if line and path in valid_lines and line in valid_lines[path]:
-                entry = {"path": path, "body": ic["comment"], "line": line, "side": "RIGHT"}
-                start = ic.get("start_line")
-                # GitHub 422s the whole review if a range leaves its hunk; contiguous valid lines stay in one hunk.
-                if isinstance(start, int) and not isinstance(start, bool) and 0 < start < line \
-                        and all(n in valid_lines[path] for n in range(start, line + 1)):
-                    entry.update(start_line=start, start_side="RIGHT")
-                valid_comments.append(entry)
+            if not (line and path in valid_lines and line in valid_lines[path]):
+                return None
+            entry = {"path": path, "body": ic["comment"], "line": line, "side": "RIGHT"}
+            start = ic.get("start_line")
+            # GitHub 422s the whole review if a range leaves its hunk; contiguous valid lines stay in one hunk.
+            if isinstance(start, int) and not isinstance(start, bool) and 0 < start < line \
+                    and all(n in valid_lines[path] for n in range(start, line + 1)):
+                entry.update(start_line=start, start_side="RIGHT")
+            return entry
+
+        classified = [(ic, group, inline_payload(ic)) for ic, group in projection]
+        kept_groups = {}
+        for group, ic in groups.items():
+            payload = inline_payload(ic)
+            if payload is not None and all(
+                    member_payload is not None
+                    for _member, member_group, member_payload in classified
+                    if member_group == group):
+                kept_groups[group] = payload
+
+        valid_comments = []
+        invalid_comments = []
+        emitted_groups = set()
+        for ic, group, payload in classified:
+            if group in kept_groups:
+                if group not in emitted_groups:
+                    valid_comments.append(kept_groups[group])
+                    emitted_groups.add(group)
+            elif payload is not None:
+                valid_comments.append(payload)
             else:
                 invalid_comments.append(ic)
 
@@ -402,9 +439,9 @@ class GitHubClient:
             logger.error(f"PR review API failed: {type(e).__name__}, falling back to comment")
 
         body = summary
-        if inline_comments:
+        if projection:
             body += "\n\n**Inline feedback:**\n"
-            for ic in inline_comments:
+            for ic, _group in projection:
                 line_ref = f":{ic['line']}" if ic.get('line') else ""
                 body += f"\n`{ic['file']}{line_ref}` — {ic['comment']}\n"
         body = _truncate_comment_body(body)

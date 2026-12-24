@@ -29,7 +29,7 @@ jobs:
         env:
           SHADOW_BOT_NAME: ${{ vars.SHADOW_BOT_NAME }}
           SHADOW_BOT_LOGIN: ${{ vars.SHADOW_BOT_LOGIN }}
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const sha = context.payload.workflow_run.head_sha;
@@ -152,7 +152,7 @@ jobs:
       - name: Configure AWS credentials (OIDC)
         id: creds
         continue-on-error: true   # no AWS_METRICS_ROLE_ARN => skip metric, don't fail
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           # PutMetricData-only role (MetricsRoleArn stack output), NOT the full
           # AWS_ROLE_ARN — this workflow only publishes a metric.

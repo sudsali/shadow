@@ -43,13 +43,13 @@ permissions:
 # disable both jobs without deleting this workflow file.
 jobs:
   shadow:
-    uses: sudsali/shadow/.github/workflows/shadow-review.yml@v1.15
+    uses: sudsali/shadow/.github/workflows/shadow-review.yml@v2.0
     with:
       pr_number: ${{ inputs.pr_number }}
       dry_run: ${{ inputs.dry_run && 'true' || 'false' }}
       # The bot's Python is checked out from shadow_ref, so it must match the `uses:` pin
       # (GitHub forbids expressions in `uses:`). Pin both to the same 40-char SHA for a fixed build.
-      shadow_ref: v1.15
+      shadow_ref: v2.0
       # Cost levers — uncomment to override the defaults (10/8). Lower
       # numbers cap Bedrock spend at the cost of review depth.
       # investigator_max_tool_calls: "5"

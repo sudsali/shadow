@@ -113,6 +113,9 @@ def test_a_finding_without_a_verdict_or_time_is_unverified_not_dropped_silently(
     _fake_critic(monkeypatch, {"F2-C2": "UPHELD"})
     merged, verified = main._verify_each_finding(_cfg(), _kwargs(), NOTES, DIFF, None)
     assert (merged.unverified, verified) == (1, {"F2-C2"})
+    _fake_critic(monkeypatch, {"F1-C1": "UPHELD"})  # the CONFIRMED F2-C2 gets no verdict
+    merged, verified = main._verify_each_finding(_cfg(), _kwargs(), NOTES, DIFF, None)
+    assert (merged.text, merged.unverified, verified) == ("VERDICT: F1-C1 | UPHELD | read it", 1, {"F1-C1"})
     calls = _fake_critic(monkeypatch, {"F1-C1": "UPHELD", "F2-C2": "UPHELD"})
     merged, verified = main._verify_each_finding(_cfg(), _kwargs(), NOTES, DIFF, time.monotonic() + 30)
     assert (calls, merged.unverified, verified) == ([], 2, set())
@@ -316,12 +319,12 @@ def test_a_fallback_verifier_prices_the_stage_at_the_fallback_model(monkeypatch)
     assert merged.model_id == "fb"
 
 
-def test_a_confirmed_finding_left_unchecked_defaults_to_upheld_like_the_single_critic(monkeypatch):
+def test_a_confirmed_finding_past_the_cap_is_unverified_not_upheld(monkeypatch):
     calls = _fake_critic(monkeypatch, {"F2-C3": "UPHELD"})
     notes = NOTES + "ID: F2-C3\nSTATUS: CONFIRMED\nFILE: src/b.scala\nLINE: 2\nCONFIDENCE: 9\nHYPOTHESIS: d\n"
     merged, verified = main._verify_each_finding(_cfg(critic_max_findings=1), _kwargs(), notes, DIFF, None)
     assert [c[0] for c in calls] == ["F2-C3"] and (verified, merged.unverified) == ({"F2-C3"}, 2)
-    assert merged.text.split("\n") == ["VERDICT: F2-C3 | UPHELD | read it", "VERDICT: F2-C2 | UPHELD | not checked within budget"]
+    assert merged.text == "VERDICT: F2-C3 | UPHELD | read it"
 
 
 def test_a_backticked_confidence_is_raised_too():

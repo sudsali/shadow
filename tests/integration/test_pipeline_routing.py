@@ -239,3 +239,105 @@ def test_verified_findings_post_without_a_note_when_others_were_left_unverified(
     crit = _m().agent_loop.AgentResult(text="verdicts", unverified=2)
     art = run("ID: C1\nSTATUS: CONFIRMED", (crit, None, [finding]))
     assert (art["action"], art["response"]) == ("RESPOND", "") and art["inline_comments"]
+
+
+def _review_with_tree(monkeypatch, tmp_path, enabled=True, changed_files=2, files=None):
+    """The artifact, the ToolRunner's arguments and the job summary of a run whose checkout is tmp_path/repo."""
+    m, written, runner = _m(), {}, {}
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("old\n")
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    gh = _Gh()
+    gh.repo_root = str(repo)
+    gh.get_pr_diff = lambda n: ("diff --git a/a.py b/a.py\nindex 3367afd..3e75765 100644\n--- a/a.py\n+++ b/a.py\n"
+                                "@@ -1 +1 @@\n-old\n+new\n")
+    gh.get_pr_files = lambda n: files or [
+        {"filename": "a.py", "status": "modified", "sha": "3e757656cf36eca53338e520d134963a44f793f8"},
+        {"filename": "<b>.py", "status": "added", "sha": "0" * 40}]
+    monkeypatch.setattr(m, "_load_pipeline_prompts", lambda *a: ("inv", "crit", "rep"))
+    monkeypatch.setattr(m, "_maybe_compute_incremental", lambda *a: ("", set()))
+    monkeypatch.setattr(m, "_build_caps", lambda *a: (None, None))
+    monkeypatch.setattr(m, "tool_specs", lambda cfg, reads_pr=False: [])
+    monkeypatch.setattr(m, "ToolRunner", lambda cfg, root, **k: runner.update(root=root, **k))
+    monkeypatch.setattr(m, "_write_artifact", written.update)
+    monkeypatch.setattr(m, "_build_provenance", lambda cfg: {})
+    monkeypatch.setattr(m, "_run_investigator", lambda *a, **k: m.agent_loop.AgentResult(text="No issues found."))
+    monkeypatch.setattr(m, "_run_critic_and_reporter",
+                        lambda **k: (None, m.PipelineEvent.NO_CONFIRMED_FINDINGS, [], m._empty_stage_metrics()))
+    cfg = SimpleNamespace(
+        escalate_label="needs-human", max_diff_for_review=0, max_files_for_review=0, agent_max_diff_chars=100_000,
+        pipeline_wall_clock_seconds=60, bedrock_model_id="inv", critic_model_id="crit", reporter_model_id="rep",
+        review_profile="precise", event_after="sha", bot_name="shadow", tools_read_pr=enabled)
+    m._run_agent_pipeline(cfg=cfg, gh=gh, bedrock=None, number=1, title="t", body="b", html_url="u",
+                          item={"changed_files": changed_files}, context="", codebase_map="", comments_data=[], is_pr_update=False)
+    return written, runner, summary.read_text() if summary.exists() else ""
+
+
+def test_tools_read_the_pr_version_when_enabled(monkeypatch, tmp_path):
+    art, runner, summary = _review_with_tree(monkeypatch, tmp_path)
+    with open(f"{runner['pr_tree'].root}/a.py") as f:
+        assert f.read() == "new\n"
+    assert art["action"] == "RESPOND"
+    assert art["tool_tree"] == {"source": "pr", "changed": 2, "unreadable": ["<b>.py"]}
+    assert "could not read 1 of the files" in summary
+    assert "<b>" not in summary  # the PR's author chooses the paths
+    assert "could not" not in str(art["response"])
+
+
+def test_tools_read_the_base_checkout_when_the_copy_fails(monkeypatch, tmp_path):
+    art, runner, summary = _review_with_tree(monkeypatch, tmp_path, changed_files=3)
+    assert runner["pr_tree"] is None and runner["root"] == str(tmp_path / "repo")
+    assert art["tool_tree"] == {"source": "base", "reason": "the list of changed files is incomplete"}
+    assert art["action"] == "RESPOND"
+    assert "read the base branch, not this PR's version" in summary
+
+
+def test_an_unexpected_error_in_the_copy_does_not_stop_the_review(monkeypatch, tmp_path):
+    art, runner, _ = _review_with_tree(monkeypatch, tmp_path, changed_files=1, files=[{"filename": "a.py", "status": "added", "sha": 7}])
+    assert runner["pr_tree"] is None
+    assert art["tool_tree"] == {"source": "base", "reason": "AttributeError"}
+    assert art["action"] == "RESPOND"
+
+
+def test_tools_read_the_base_checkout_by_default(monkeypatch, tmp_path):
+    art, runner, summary = _review_with_tree(monkeypatch, tmp_path, enabled=False)
+    assert runner["pr_tree"] is None and "tool_tree" not in art and summary == ""
+
+
+@pytest.mark.parametrize("event, inv_error, incomplete", [
+    (None, None, None), ("CRITIC_FAILED", None, None), ("REPORTER_FAILED", None, None), (None, "max_tokens", "max_tokens")])
+def test_critic_verdicts_reach_the_artifact_on_every_outcome(run, event, inv_error, incomplete):
+    crit = _m().agent_loop.AgentResult(text="VERDICT: C1 | OVERTURNED | guarded by the caller")
+    art = run("ID: C1\nSTATUS: CONFIRMED", (crit, event, []), inv_error=inv_error, incomplete=incomplete)
+    assert art["critic_verdicts"] == crit.text
+
+
+def test_critic_verdicts_reach_the_artifact_of_a_throttled_run(run):
+    art = run("notes", (_crit(), "REPORTER_FAILED", []), throttled=True)
+    assert (art["action"], art["critic_verdicts"]) == ("SKIP", "verdicts")
+
+
+def _written(monkeypatch, **text):
+    m, written = _m(), {}
+    monkeypatch.setattr(m, "_write_artifact", written.update)
+    monkeypatch.setattr(m, "_build_provenance", lambda cfg: {})
+    m.sanitizer_mod.reset_security_events()
+    m._write_artifact_pipeline(cfg=SimpleNamespace(bedrock_model_id="inv"), action="RESPOND", reason=None, title="t",
+                               html_url="u", number=1, inv_tmpl="i", critic_tmpl="c", reporter_tmpl="r", inline_comments=[],
+                               response="", is_incremental=False, metrics={}, tool_trace=[], **text)
+    return written
+
+
+def test_a_secret_in_a_critic_verdict_is_redacted_from_the_artifact(monkeypatch):
+    secret = "ghp_" + "a" * 36
+    art = _written(monkeypatch, investigator_summary="ID: C1", critic_verdicts=f"VERDICT: C1 | UPHELD | {secret}")
+    assert secret not in str(art)
+    assert art["critic_verdicts"].startswith("[redacted")
+    assert art["investigator_summary"] == "ID: C1"
+    assert art["security_events"]["total_blocks"] == 1
+
+
+def test_no_critic_verdicts_key_when_the_critic_returned_nothing(monkeypatch):
+    assert "critic_verdicts" not in _written(monkeypatch, critic_verdicts="")

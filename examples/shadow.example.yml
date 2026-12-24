@@ -27,5 +27,5 @@ bot:
 models:
   investigator: us.anthropic.claude-opus-5-5
   critic: us.anthropic.claude-opus-5-5
-  reporter: us.anthropic.claude-haiku-5-5   # PR-review JSON formatting
+  reporter: us.anthropic.claude-haiku-5-5   # text-protocol PR-review JSON formatting
   # issue: <model>   # issue/followup answers; defaults to `reporter`.
