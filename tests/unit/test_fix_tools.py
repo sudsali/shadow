@@ -221,6 +221,52 @@ def test_tool_call_log_redacts_secret_shaped_args():
     assert _summarize_args({"pattern": key, "path_glob": ".py"}).endswith("path_glob='.py'")
 
 
+def test_tool_call_log_redacts_model_written_keys_and_caps_every_part():
+    from shadow.agent_loop import _summarize_args
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    out = _summarize_args({key: "benign", "n": list(range(500))})
+    assert key[:12] not in out and "n=" in out and len(out.split("n=")[1]) <= 60
+    assert len(_summarize_args({f"k{i}": "v" * 60 for i in range(20)})) == 300
+
+
+def test_tool_call_log_redacts_a_model_written_tool_name(caplog):
+    import collections
+    import logging
+    from types import SimpleNamespace
+    from shadow import agent_loop
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    runner = SimpleNamespace(run=lambda name, args: "ok")
+    with caplog.at_level(logging.INFO, logger="shadow"):
+        agent_loop._execute_or_budget(key, {"pattern": "x"}, "critic", 1, runner, agent_loop.AgentCaps(),
+                                      agent_loop.AgentResult(), collections.Counter())
+    assert caplog.records and key[:12] not in caplog.text
+
+
+def test_tool_call_log_keeps_model_written_names_and_keys_on_one_line(caplog):
+    import collections
+    import logging
+    from types import SimpleNamespace
+    from shadow import agent_loop
+    forged = "read_file\n::error::forged-by-model"
+    with caplog.at_level(logging.INFO, logger="shadow"):
+        agent_loop._execute_or_budget(forged, {forged: forged}, "critic", 1, SimpleNamespace(run=lambda n, a: "ok"),
+                                      agent_loop.AgentCaps(), agent_loop.AgentResult(), collections.Counter())
+    lines = [line for r in caplog.records for line in r.getMessage().splitlines()]
+    assert len(lines) == len(caplog.records) == 1 and "::error::" not in lines[0].split(" ", 2)[0]
+    assert not any(line.lstrip().startswith("::") for line in lines)
+
+
+def test_the_budget_log_redacts_the_tool_name(caplog):
+    import collections
+    import logging
+    from shadow import agent_loop
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    caps = agent_loop.AgentCaps(per_tool_max_calls={key: 0})
+    with caplog.at_level(logging.INFO, logger="shadow"):
+        agent_loop._execute_or_budget(key, {}, "critic", 1, None, caps, agent_loop.AgentResult(), collections.Counter())
+    assert caplog.records and key[:12] not in caplog.text
+
+
 def test_tool_call_log_redacts_a_secret_past_the_truncation_point():
     from shadow.agent_loop import _summarize_args
     assert "[redacted]" in _summarize_args({"pattern": "x" * 70 + " AKIA" + "IOSFODNN7EXAMPLE"})

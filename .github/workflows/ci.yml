@@ -26,8 +26,8 @@ jobs:
       - name: Run unit + integration + contract + replay-bench tests
         run: python -m pytest tests/ -v
 
+      # A known vulnerability fails CI. To accept one, add `--ignore-vuln <id>` here with its reason and review date.
       - name: Audit pinned dependencies
-        continue-on-error: true  # a new advisory should not block unrelated PRs; Dependabot raises the update
         run: |
           pip install pip-audit==2.10.1
           pip-audit -r requirements.txt

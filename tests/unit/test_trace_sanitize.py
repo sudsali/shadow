@@ -124,3 +124,10 @@ def test_shallow_structure_unaffected_by_cap():
     }]
     out = _sanitize_trace(trace)
     assert out[0]["args"]["a"]["b"]["c"] == "leaf"
+
+
+def test_model_written_tool_names_and_arg_keys_are_redacted():
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    out = _sanitize_trace([{"tool": key, "args": {key: "x", "path": "a.py"}, "result_summary": ""}])
+    assert key not in str(out)
+    assert out[0]["tool"] == "[redacted]" and out[0]["args"]["path"] == "a.py"

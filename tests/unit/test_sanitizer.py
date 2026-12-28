@@ -90,3 +90,28 @@ def test_does_not_wrap_hash_ref_inside_codeblock():
     out = sanitize("```\n#1234 in code\n```")
     assert out is not None
     assert "`#1234`" not in out
+
+
+def test_a_run_of_mentions_is_one_code_span():
+    # Wrapping only @a would leave `@a`@b, which GitHub renders as a mention of @b.
+    assert sanitize("@a@b") == "`@a@b`"
+    assert sanitize("x `y @a@b #1") == "x `y @\u200ba@\u200bb #\u200b1"
+
+
+def test_text_the_rewrite_turns_into_a_match_is_blocked():
+    # The backtick put before @a completes `u:`...`@`, a URL password.
+    assert sanitize("x://u:@a") is None
+
+
+def test_a_doubled_bang_cannot_rebuild_an_image():
+    assert sanitize("!![x](http://e/a.png)") == "[x](http://e/a.png)"
+
+
+def test_sanitize_leaves_its_own_output_unchanged():
+    # The artifact writer and act() both sanitize, so a second pass must not change what is posted.
+    import random
+    rnd, alpha = random.Random(7), list("@ab#1`\n&/-. ![]<img>x\u200b:u")
+    for _ in range(20000):
+        t = "".join(rnd.choice(alpha) for _ in range(rnd.randint(1, 16)))
+        s = sanitize(t)
+        assert s is None or sanitize(s) == s, repr(t)

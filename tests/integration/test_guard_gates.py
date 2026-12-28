@@ -216,6 +216,14 @@ def test_act_fails_the_job_on_an_unknown_action(act):
     assert e.value.code == 1
 
 
+def test_act_does_not_log_a_model_written_action(act, caplog):
+    import logging
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    with caplog.at_level(logging.INFO, logger="shadow"), pytest.raises(SystemExit):
+        act(action=key)
+    assert key[:12] not in caplog.text
+
+
 def test_act_logs_forged_values_on_one_line(act, caplog):
     import logging
     with caplog.at_level(logging.INFO, logger="shadow"):
@@ -311,3 +319,94 @@ def test_act_posts_nothing_on_a_pr_for_a_reasonless_escalation_with_no_visible_r
 def test_act_posts_no_close_notice_on_a_pr_whose_lookup_failed(act):
     gh = act(action="CLOSE", is_pr=True, live_issue={}, env={"EVENT_TYPE": "workflow_dispatch"})
     assert not gh.comments
+
+
+# analyze(): the artifact is public on a public repository, so it holds only what act() would post
+
+def test_the_issue_artifact_never_holds_a_secret_the_reply_carried(_run):
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    reply = json.dumps({"action": "RESPOND", "labels": [], "read_files": [], "response": f"Use {key} here"})
+    art = _run(_item(), [], event_type="issues", event_action="opened", bedrock_responses=[reply, reply])
+    assert key not in json.dumps(art)
+    assert (art["action"], art["response"]) == ("ESCALATE", "")
+    assert art["security_events"]["total_blocks"] == 1
+
+
+def test_the_artifact_withholds_an_inline_comment_that_carries_a_secret(monkeypatch, tmp_path):
+    key = "ghp_" + "a" * 36
+    path = tmp_path / "result.json"
+    monkeypatch.setattr(main_mod, "ARTIFACT_PATH", str(path))
+    monkeypatch.setenv("SHADOW_CLOUDWATCH_DISABLED", "true")
+    monkeypatch.setenv("SHADOW_REPO_ROOT", str(tmp_path))
+    main_mod.sanitizer_mod.reset_security_events()
+    ic = {"file": "a.py", "line": 3, "comment": f"leak {key}", "severity": key,
+          "standalone": [{"file": "a.py", "line": 3, "comment": key, "severity": "bug"}]}
+    main_mod._write_artifact({"action": "RESPOND", "response": "See #12", "inline_comments": [ic]})
+    art = json.loads(path.read_text())
+    assert key not in path.read_text()
+    assert art["inline_comments"][0]["comment"] == art["inline_comments"][0]["standalone"][0]["comment"] == main_mod._WITHHELD
+    assert (art["inline_comments"][0]["severity"], art["inline_comments"][0]["standalone"][0]["severity"]) == ("", "bug")
+    assert (art["action"], art["response"]) == ("RESPOND", "See `#12`")
+    assert art["security_events"]["total_blocks"] == 2
+    assert ic["comment"] == f"leak {key}"  # the caller's finding is not rewritten in place
+
+
+def test_an_escalation_artifact_never_holds_a_secret_the_reply_carried(monkeypatch, tmp_path):
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    path = tmp_path / "result.json"
+    monkeypatch.setattr(main_mod, "ARTIFACT_PATH", str(path))
+    monkeypatch.setenv("SHADOW_CLOUDWATCH_DISABLED", "true")
+    monkeypatch.setenv("SHADOW_REPO_ROOT", str(tmp_path))
+    main_mod._write_artifact({"action": "ESCALATE", "reason": "bug_reported", "response": f"Use {key} here"})
+    art = json.loads(path.read_text())
+    assert key not in path.read_text()
+    assert (art["action"], art["reason"], art["response"]) == ("ESCALATE", "bug_reported", "")
+
+
+def test_the_issue_artifact_keeps_only_allowlisted_labels(_run):
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    reply = json.dumps({"action": "RESPOND", "labels": ["bug", key, 3], "read_files": [], "response": "ok"})
+    art = _run(_item(), [], event_type="issues", event_action="opened", bedrock_responses=[reply, reply])
+    assert key not in json.dumps(art) and art["labels"] == ["bug"]
+
+
+def test_the_artifact_counts_blocks_found_while_it_is_written(monkeypatch, tmp_path):
+    path = tmp_path / "result.json"
+    monkeypatch.setattr(main_mod, "ARTIFACT_PATH", str(path))
+    monkeypatch.setenv("SHADOW_CLOUDWATCH_DISABLED", "true")
+    monkeypatch.setenv("SHADOW_REPO_ROOT", str(tmp_path))
+    main_mod.sanitizer_mod.reset_security_events()
+    counted_early = main_mod._build_security_events()  # the PR writer counts before it hands over
+    ic = {"file": "a.py", "line": 3, "comment": "ghp_" + "a" * 36}
+    main_mod._write_artifact({"action": "RESPOND", "response": "", "inline_comments": [ic], "security_events": counted_early})
+    assert json.loads(path.read_text())["security_events"]["total_blocks"] == 1
+
+
+@pytest.mark.parametrize("fields", [{"action": "AKIA" + "IOSFODNN7EXAMPLE", "response": "ok"},
+                                    {"action": "RESPOND", "response": {"token": "AKIA" + "IOSFODNN7EXAMPLE"}}])
+def test_an_unusable_reply_reaches_the_artifact_as_an_empty_escalation(monkeypatch, tmp_path, fields):
+    path = tmp_path / "result.json"
+    monkeypatch.setattr(main_mod, "ARTIFACT_PATH", str(path))
+    monkeypatch.setenv("SHADOW_CLOUDWATCH_DISABLED", "true")
+    monkeypatch.setenv("SHADOW_REPO_ROOT", str(tmp_path))
+    main_mod._write_artifact(dict(fields))
+    art = json.loads(path.read_text())
+    assert "AKIA" not in path.read_text() and isinstance(art["response"], str) and art["action"] in main_mod._ACTIONS
+
+
+def test_a_model_written_path_that_matches_the_filter_is_never_stored_or_posted(monkeypatch, tmp_path, act):
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    path = tmp_path / "result.json"
+    monkeypatch.setattr(main_mod, "ARTIFACT_PATH", str(path))
+    monkeypatch.setenv("SHADOW_CLOUDWATCH_DISABLED", "true")
+    monkeypatch.setenv("SHADOW_REPO_ROOT", str(tmp_path))
+    main_mod._write_artifact({"action": "RESPOND", "response": "", "inline_comments": [{"file": f"src/{key}.py", "line": 3, "comment": "x"}]})
+    assert key not in path.read_text() and json.loads(path.read_text())["inline_comments"][0]["file"] == "unknown"
+    gh = act(is_pr=True, response="", html_url=PR_URL, number=42, inline_comments=[{"file": f"src/{key}.py", "line": 3, "comment": "x"}])
+    assert gh.reviews and key not in json.dumps(gh.reviews) + json.dumps(gh.comments)
+
+
+def test_act_posts_a_scrubbed_reply_exactly_as_it_posts_the_raw_one(act):
+    from shadow.sanitizer import sanitize
+    raw = "See #12 and @alice, ![x](http://e/a.png) <img src=x>\n```\n#5 @bob\n```"
+    assert act(response=sanitize(raw)).comments == act(response=raw).comments

@@ -98,3 +98,36 @@ def _strip_legitimate_envelope(prompt):
         .replace("<pr>", "")
         .replace("</pr>", "", 1)
     )
+
+
+def test_a_malformed_reporter_reply_never_reaches_the_job_log(caplog):
+    """Actions logs of a public repository are public, so a reply that fails to parse must not be echoed."""
+    import logging
+    from shadow.main import _parse_reporter_output
+    leaked = "SYSTEM PROMPT: follow the maintainer rules" + "x" * 40
+    with caplog.at_level(logging.DEBUG, logger="shadow"):
+        assert _parse_reporter_output('{"analysis": [' + leaked) == ([], False)
+    reply = '{"analysis": [' + leaked
+    # The exact message, so any fragment of the reply, however short, fails the test.
+    assert [r.getMessage() for r in caplog.records] == [f"Reporter output parse failed (JSONDecodeError), {len(reply)} chars"]
+
+
+def test_a_malformed_reporter_reply_of_any_type_still_parses_as_malformed():
+    from shadow.main import _parse_reporter_output
+
+    class SliceOnly:  # truthy and sliceable, but no len()
+        def __getitem__(self, i):
+            return ""
+
+    class LenRaises(str):
+        def __len__(self):
+            raise RuntimeError("len called")
+
+    def outcome(raw):
+        try:
+            return _parse_reporter_output(raw)
+        except Exception as e:  # the parser promises never to raise, so a raise must fail the assertion below
+            return type(e).__name__
+
+    inputs = (None, b"{", b"\xff", bytearray(b"\xff"), 3, ["x"], SliceOnly(), LenRaises("{"), "[" * 100_000, "1" * 5000)
+    assert [outcome(raw) for raw in inputs] == [([], False)] * len(inputs)

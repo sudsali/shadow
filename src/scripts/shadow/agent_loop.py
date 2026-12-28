@@ -1,5 +1,6 @@
 """Multi-turn Bedrock Converse tool-use loop with budget caps and a final commit phase."""
 import logging
+import re
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -372,7 +373,7 @@ def _execute_or_budget(tool_name, tool_args, agent_name, turn, tool_runner,
         return _truncate(clean_code(text if isinstance(text, str) else str(text), tags=False))
     per_tool_cap = caps.per_tool_max_calls.get(tool_name)
     if per_tool_cap is not None and per_tool_calls[tool_name] >= per_tool_cap:
-        logger.info("[%s turn=%d] %s budget exhausted", agent_name, turn, tool_name)
+        logger.info("[%s turn=%d] %s budget exhausted", agent_name, turn, _log_safe(str(tool_name))[:60])
         return (
             f"BUDGET EXHAUSTED: tool '{tool_name}' has been called {per_tool_cap} "
             "times. Investigate with information already gathered, or use a "
@@ -402,7 +403,7 @@ def _execute_or_budget(tool_name, tool_args, agent_name, turn, tool_runner,
     result.tool_output_chars += len(text)
     logger.info(
         "[%s turn=%d] %s(%s) → %d chars in %dms",
-        agent_name, turn, tool_name, _summarize_args(tool_args), len(text), latency_ms,
+        agent_name, turn, _log_safe(str(tool_name))[:60], _summarize_args(tool_args), len(text), latency_ms,
     )
     result.tool_trace.append({
         "agent": agent_name,
@@ -451,20 +452,25 @@ def _aggregate_all_assistant_text(messages):
     return "\n\n".join(parts)
 
 
+_LOG_BREAKS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+
 def _log_safe(s):
-    # Scrub before truncating so a cut cannot hide a secret from the filter.
+    # Scrub before truncating so a cut cannot hide a secret from the filter, then keep it on one line:
+    # a model-written line break could start a forged "::error::" workflow command.
     scrubbed = sanitize(s)
-    return scrubbed if scrubbed is not None else "[redacted]"
+    return _LOG_BREAKS_RE.sub(" ", scrubbed) if scrubbed is not None else "[redacted]"
 
 
 def _summarize_args(args):
-    """One-line repr of tool args, secret-scrubbed and truncated for log output."""
+    """One-line repr of tool args, secret-scrubbed and truncated for log output; the model writes keys as well as values."""
     if not isinstance(args, dict):
         return _log_safe(repr(args))[:80]
     parts = []
     for k, v in args.items():
+        key = _log_safe(str(k))[:40]
         if isinstance(v, str):
-            parts.append(f"{k}={_log_safe(v)[:60]!r}")
+            parts.append(f"{key}={_log_safe(v)[:60]!r}")
         else:
-            parts.append(f"{k}={_log_safe(repr(v))}")
-    return ", ".join(parts)
+            parts.append(f"{key}={_log_safe(repr(v))[:60]}")
+    return ", ".join(parts)[:300]

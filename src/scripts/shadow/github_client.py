@@ -304,7 +304,7 @@ class GitHubClient:
             return ""
         full_path = os.path.realpath(os.path.join(self._repo_root, path))
         if not (full_path.startswith(repo_root + os.sep) or full_path == repo_root):
-            logger.error(f"Blocked path traversal: {path}")
+            logger.error("Blocked path traversal (%d chars)", len(str(path)))  # the model chose the path
             return ""
         try:
             with open(full_path, "r", errors="replace") as f:
@@ -320,12 +320,13 @@ class GitHubClient:
             resp = requests.get(url, headers=headers, timeout=self._timeout)
             return resp.text if resp.status_code == 200 else ""
         except Exception as e:
-            logger.error(f"File fetch failed ({path}): {e}")
+            logger.error("File fetch failed (%s)", type(e).__name__)  # the model chose the path, and the error repeats it
             return ""
 
     def post_comment(self, number, body):
         if self._dry_run:
-            logger.info(f"[DRY RUN] Comment on #{number}: {body[:80]}...")
+            # One line: a model-written line break could start a forged "::error::" workflow command.
+            logger.info("[DRY RUN] Comment on #%s: %s...", number, re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]", " ", str(body)[:80]))
             return True
         body = _truncate_comment_body(body)
         return self._post(f"/repos/{self._repo}/issues/{number}/comments", {"body": body})
@@ -427,8 +428,8 @@ class GitHubClient:
                 logger.error(f"PR review API failed: {resp.status_code}")
                 return False
             if resp is not None:
+                # The error body can echo the model-written request, and Actions logs may be public.
                 logger.error(f"PR review API failed: {resp.status_code}, falling back to comment")
-                logger.error(f"Response: {resp.text[:500]}")
         except requests.exceptions.ConnectTimeout as e:
             logger.error(f"PR review API failed: {type(e).__name__}, falling back to comment")
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:

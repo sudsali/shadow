@@ -126,3 +126,9 @@ def test_requirements_pin_and_hash_every_package_including_transitive_ones():
         assert "==" in name and hashes and all(h.startswith("--hash=sha256:") for h in hashes), name
     direct = [l.split("==")[0].lower() for l in (ROOT / "requirements.in").read_text().splitlines() if "==" in l]
     assert all(any(e[0].split("==")[0].lower() == d for e in entries) for d in direct)
+
+
+def test_a_known_vulnerability_fails_ci():
+    steps = [s for job in yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"].values() for s in job.get("steps", [])]
+    audit = [s for s in steps if "pip-audit -r requirements.txt" in s.get("run", "")]
+    assert audit and not any(s.get("continue-on-error") for s in audit)

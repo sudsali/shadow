@@ -499,3 +499,42 @@ def test_a_call_the_breaker_skips_reports_the_breakers_cause(own_last_throttled,
     client._thread.throttled = own_last_throttled
     assert client.invoke_with_usage("s", "u", model_id="m") == (None, {})
     assert client.this_thread_was_throttled() is breaker_cause_throttle
+
+
+def test_a_file_fetch_failure_does_not_log_the_model_chosen_path(monkeypatch, caplog, tmp_path):
+    import logging
+    from shadow import github_client
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    def boom(url, **k):
+        raise RuntimeError(f"connection reset for {url}")
+    monkeypatch.setattr(github_client.requests, "get", boom)
+    gh = _gh()
+    gh._repo_root = str(tmp_path)
+    with caplog.at_level(logging.INFO, logger="shadow"):
+        assert gh.get_file_content(f"src/{key}.py") == ""
+        assert gh.read_local_file(f"../{key}") == ""
+    assert caplog.records and key[:12] not in caplog.text
+
+
+def test_the_dry_run_comment_log_stays_on_one_line(caplog):
+    import logging
+    gh = _gh()
+    gh._dry_run = True
+    with caplog.at_level(logging.INFO, logger="shadow"):
+        assert gh.post_comment(42, "safe first line\n::error::forged-by-model")
+    lines = [line for r in caplog.records for line in r.getMessage().splitlines()]
+    assert len(lines) == 1 and "::error::" in lines[0] and not lines[0].startswith("::")
+
+
+def test_a_rejected_review_does_not_log_the_error_body(monkeypatch, caplog):
+    import logging
+    from unittest import mock
+    from shadow import github_client as gc
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    gh = _gh()
+    monkeypatch.setattr(gh, "_get_valid_diff_lines", lambda n: {})
+    replies = [mock.Mock(status_code=422, text=f'{{"message": "Validation Failed", "body": "{key}"}}'), mock.Mock(status_code=201)]
+    with caplog.at_level(logging.INFO, logger="shadow"), mock.patch.object(gc.requests, "post", side_effect=replies):
+        assert gh.post_pr_review(1, "summary", []) is True
+    assert "PR review API failed: 422" in caplog.text and key[:12] not in caplog.text

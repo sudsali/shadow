@@ -396,7 +396,8 @@ def analyze():
             and isinstance(labels, list) and "bug" in labels:
         action, extra = "ESCALATE", {"reason": "bug_reported"}
     _write_artifact({
-        "action": action, "labels": labels,
+        # act() applies the same allowlist; the artifact is public, so model text outside it stays out.
+        "action": action, "labels": [l for l in labels if isinstance(l, str) and l in cfg.allowed_labels] if isinstance(labels, list) else [],
         "response": parsed.get("response", ""),
         "inline_comments": parsed.get("inline_comments", []),
         "title": title, "html_url": html_url, "number": number, **extra,
@@ -413,9 +414,17 @@ def _live_head(gh, number):
     return _nested_get(pr, "head", "sha") if isinstance(pr, dict) else ""
 
 
+_ACTIONS = ("SKIP", "RESPOND", "ESCALATE", "CLOSE")
+
+
+def _postable_path(path):
+    """The path, or "" when it matches the output safety filter: the text protocol's Reporter writes it freely, and it is printed."""
+    return "" if sanitize(path) is None else path
+
+
 def _validated_inline_comment(ic, comment):
     """Rebuild a forgeable artifact entry from checked fields; the poster prints `file` in a code span and indexes by it."""
-    path = _canonicalize_path(ic["file"]) if isinstance(ic.get("file"), str) else ""
+    path = _postable_path(_canonicalize_path(ic["file"])) if isinstance(ic.get("file"), str) else ""
     entry = {"file": path or "unknown", "comment": comment, "line": None}
     for key in ("line", "start_line"):
         n = ic.get(key)
@@ -471,8 +480,8 @@ def act():
         logger.warning("SHADOW_VERIFY_ARTIFACT=false; integrity check skipped")
 
     action = result.get("action", "SKIP")
-    if action not in ("SKIP", "RESPOND", "ESCALATE", "CLOSE"):
-        logger.error("Invalid action in artifact: %r", action)
+    if action not in _ACTIONS:
+        logger.error("Invalid action in artifact (%s)", type(action).__name__)  # the value may be model-written
         sys.exit(1)
 
     # The stamp is an unkeyed hash, so act posts only to its own item and takes the link, title and PR flag from GitHub.
@@ -911,12 +920,45 @@ def _verify_artifact_integrity(data):
     return True, "ok"
 
 
+def _scrub_model_text(data):
+    """Apply act()'s output checks before the artifact, which is public on a public repository, is written."""
+    if data.get("action") not in _ACTIONS:  # act() rejects any other action, and an unusable reply escalates
+        data["action"] = "ESCALATE"
+    response = data.get("response")
+    if "response" in data and not isinstance(response, str):
+        data["response"] = ""
+    if isinstance(response, str) and response:
+        safe = sanitize(response)
+        data["response"] = safe or ""
+        if safe is None and data.get("action") == "RESPOND":  # act() escalates a blocked reply the same way
+            data["action"] = "ESCALATE"
+    comments = data.get("inline_comments")
+    if isinstance(comments, list):
+        data["inline_comments"] = [_scrub_comment(ic) for ic in comments]
+
+
+def _scrub_comment(ic):
+    if not isinstance(ic, dict):
+        return ic
+    ic = dict(ic)
+    if isinstance(ic.get("file"), str) and not _postable_path(ic["file"]):
+        ic["file"] = "unknown"
+    if "severity" in ic and str(ic["severity"]).upper() not in _SEVERITY_RANK:  # the text protocol does not enforce the enum
+        ic["severity"] = ""
+    if isinstance(ic.get("comment"), str):
+        safe = sanitize(ic["comment"])
+        ic["comment"] = _WITHHELD if safe is None else safe
+    if isinstance(ic.get("standalone"), list):
+        ic["standalone"] = [_scrub_comment(p) for p in ic["standalone"]]
+    return ic
+
+
 def _write_artifact(data):
-    # Every artifact, SKIP included, carries provenance and security_events.
+    _scrub_model_text(data)
+    # Every artifact, SKIP included, carries provenance and security_events, counted after the scrub above.
     if "provenance" not in data:
         data["provenance"] = _build_provenance_from_env()
-    if "security_events" not in data:
-        data["security_events"] = _build_security_events()
+    data["security_events"] = _build_security_events()
     # Atomic write: a SIGTERM at the job timeout must not leave half-written JSON.
     _stamp_artifact(data)
     os.makedirs(os.path.dirname(ARTIFACT_PATH) or "/tmp", exist_ok=True)
@@ -2456,6 +2498,9 @@ def _dedupe_findings(comments, slack=2):
 
 def _parse_reporter_output(raw):
     """Return (inline_comments, parse_ok); never raises. parse_ok=False means malformed, not clean."""
+    if type(raw) is not str:  # Bedrock replies are plain strings, and only a plain str has a len() that cannot raise
+        logger.error("Reporter output parse failed (%s reply)", type(raw).__name__)
+        return [], False
     try:
         result = json.loads(raw)
         if not isinstance(result, dict):
@@ -2498,9 +2543,9 @@ def _parse_reporter_output(raw):
             # Dropping the only item would let a real finding read as a clean review.
             raise TypeError("every undisproved item lacks a finding")
         return out, True
-    except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
-        logger.error("Reporter output parse failed (%s): %r",
-                     type(e).__name__, (raw or "")[:500])
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:  # ValueError covers JSONDecodeError
+        # Actions logs of a public repository are public, so log the shape of the reply, never its text.
+        logger.error("Reporter output parse failed (%s), %d chars", type(e).__name__, len(raw))
         return [], False
 
 
@@ -2628,7 +2673,7 @@ def _sanitize_trace(trace):
             if id(v) in seen:
                 return "[cycle]"
             new_seen = seen | {id(v)}
-            return {k: _walk(x, depth + 1, new_seen) for k, x in v.items()}
+            return {(_scrub_str(k) if isinstance(k, str) and k else k): _walk(x, depth + 1, new_seen) for k, x in v.items()}
         if isinstance(v, list):
             if id(v) in seen:
                 return "[cycle]"
@@ -2641,6 +2686,8 @@ def _sanitize_trace(trace):
         if not isinstance(entry, dict):
             continue
         cleaned = dict(entry)
+        if isinstance(cleaned.get("tool"), str) and cleaned["tool"]:
+            cleaned["tool"] = _scrub_str(cleaned["tool"])
         rs = cleaned.get("result_summary")
         if isinstance(rs, str) and rs:
             cleaned["result_summary"] = _scrub_str(rs)
